@@ -217,22 +217,37 @@ static void v8_handler(void *user_data, v8_parms_t *result)
 }
 /*- End of function --------------------------------------------------------*/
 
-static void apply_test_request(v34_state_t *s)
+static const char *test_env(const char *name, bool caller)
+{
+    char buf[64];
+    const char *v;
+
+    /* NAME_CALLER or NAME_ANSWERER applies to one modem, and overrides NAME */
+    snprintf(buf, sizeof(buf), "%s_%s", name, (caller)  ?  "CALLER"  :  "ANSWERER");
+    if ((v = getenv(buf)))
+        return v;
+    /*endif*/
+    return getenv(name);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void apply_test_request(v34_state_t *s, bool caller)
 {
     /* V34_TEST_REQUEST=nl,expanded[,h1re,h1im,h2re,h2im,h3re,h3im]: what this modem's MP
        asks the far end transmitter to do */
     int v[8];
     int i;
+    const char *e;
 
     /* V34_TEST_TRELLIS=0, 1 or 2: ask for the 16, 32 or 64 state code */
-    if (getenv("V34_TEST_TRELLIS"))
-        s->tx.request_trellis = atoi(getenv("V34_TEST_TRELLIS"));
+    if ((e = test_env("V34_TEST_TRELLIS", caller)))
+        s->tx.request_trellis = atoi(e);
     /*endif*/
-    if (getenv("V34_TEST_REQUEST") == NULL)
+    if ((e = test_env("V34_TEST_REQUEST", caller)) == NULL)
         return;
     /*endif*/
     memset(v, 0, sizeof(v));
-    if (sscanf(getenv("V34_TEST_REQUEST"), "%d,%d,%d,%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) < 2)
+    if (sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) < 2)
         return;
     /*endif*/
     s->tx.request_nl = v[0];
@@ -879,7 +894,7 @@ int main(int argc, char *argv[])
         exit(2);
     }
     /*endif*/
-    apply_test_request(&v34_caller);
+    apply_test_request(&v34_caller, true);
     v34_set_get_aux_bit(&v34_caller, v34_get_aux_bit, &v34_caller);
     v34_set_put_aux_bit(&v34_caller, v34_put_aux_bit, &v34_caller);
     v34_tx_power(&v34_caller, signal_level);
@@ -926,7 +941,7 @@ int main(int argc, char *argv[])
         exit(2);
     }
     /*endif*/
-    apply_test_request(&v34_answerer);
+    apply_test_request(&v34_answerer, false);
     v34_set_get_aux_bit(&v34_answerer, v34_get_aux_bit, &v34_caller);
     v34_set_put_aux_bit(&v34_answerer, v34_put_aux_bit, &v34_caller);
     v34_tx_power(&v34_answerer, signal_level);
