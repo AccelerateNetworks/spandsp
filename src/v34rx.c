@@ -2703,11 +2703,44 @@ static void pri_restart_s_search(v34_rx_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+/* Check the start bits, then the CRC, of an MP sequence of len bits (to the end of the
+   CRC). The CRC covers everything except the frame sync, start bits and fill bits, so
+   it covers each 16 bit block after a start bit. Returns the CRC remainder, which is
+   zero for a good MP, or 0xFFFFFFFF if a start bit is wrong. */
+static uint32_t pri_mp_check(const uint8_t bits[], int len)
+{
+    uint16_t crc;
+    int i;
+    int crc_start;
+
+    crc_start = len - 16;
+    for (i = 17;  i < crc_start;  i += 17)
+    {
+        if (bits[i] != 0)
+            return 0xFFFFFFFF;
+        /*endif*/
+    }
+    /*endfor*/
+    crc = 0xFFFF;
+    for (i = 18;  i < crc_start;  i++)
+    {
+        if ((i % 17) == 0)
+            continue;
+        /*endif*/
+        crc = crc_itu16_bits(bits[i], 1, crc);
+    }
+    /*endfor*/
+    for (i = crc_start;  i < len;  i++)
+        crc = crc_itu16_bits(bits[i], 1, crc);
+    /*endfor*/
+    return crc;
+}
+/*- End of function --------------------------------------------------------*/
+
 static void pri_mp_bit(v34_rx_state_t *s, int bit)
 {
     int i;
-    int len;
-    uint16_t crc;
+    uint32_t crc;
     uint8_t buf[25];
 
     if (s->pri_mp_bit_count == 0)
@@ -2737,32 +2770,13 @@ static void pri_mp_bit(v34_rx_state_t *s, int bit)
     if (s->pri_mp_len == 0  ||  s->pri_mp_bit_count < s->pri_mp_len)
         return;
     /*endif*/
-    /* Check the start bits, then the CRC. The CRC covers everything except the frame
-       sync, start bits and fill bits, so it covers each 16 bit block after a start bit. */
-    len = s->pri_mp_len - 16;
-    crc = 0xFFFF;
-    for (i = 17;  i < len;  i += 17)
+    if ((crc = pri_mp_check(s->pri_mp_bits, s->pri_mp_len)) == 0xFFFFFFFF)
     {
-        if (s->pri_mp_bits[i] != 0)
-        {
-            span_log(s->logging, SPAN_LOG_FLOW, "Rx - MP start bit %d is not zero\n", i);
-            s->pri_mp_bit_count = 0;
-            return;
-        }
-        /*endif*/
+        span_log(s->logging, SPAN_LOG_FLOW, "Rx - MP start bit is not zero\n");
+        s->pri_mp_bit_count = 0;
+        return;
     }
-    /*endfor*/
-    for (i = 18;  i < len;  i++)
-    {
-        if ((i % 17) == 0)
-            continue;
-        /*endif*/
-        crc = crc_itu16_bits(s->pri_mp_bits[i], 1, crc);
-    }
-    /*endfor*/
-    for (i = len;  i < s->pri_mp_len;  i++)
-        crc = crc_itu16_bits(s->pri_mp_bits[i], 1, crc);
-    /*endfor*/
+    /*endif*/
     span_log(s->logging, SPAN_LOG_FLOW, "Rx - MP type %d, CRC result 0x%x\n", s->pri_mp_bits[18], crc);
     if (crc == 0)
     {
@@ -3028,6 +3042,13 @@ static void pri_pp_train(v34_rx_state_t *s)
         /*endif*/
     }
     /*endfor*/
+    if (best_e2 >= 1.0e30f)
+    {
+        /* No solution, so leave the equalizer as it is and let TRN train it */
+        span_log(s->logging, SPAN_LOG_FLOW, "Rx - PP least squares equalizer failed\n");
+        return;
+    }
+    /*endif*/
     memcpy(s->pri_eq_coeff, best_coeff, sizeof(best_coeff));
     /* Our symbol n is PP symbol n + best_k. Take the alignment closest to what we expected. */
     k = (best_k >= 24)  ?  best_k - 48  :  best_k;
@@ -3039,7 +3060,8 @@ static void pri_pp_train(v34_rx_state_t *s)
 static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
 {
     complexf_t target;
-    uint32_t bits;
+    uint8_t cand_bits[V34_PRI_CAND_BITS];
+    bool accept;
     int i;
     int j;
     int k;
@@ -3142,7 +3164,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                 s->pri_cand_mask[i] = (s->pri_phase == 3)  ?  0x3  :  0x4;
                 s->pri_cand_errors[i] = s->pri_trn_errors;
                 s->pri_cand_ref[i] = j;
-                s->pri_cand_bits[i] = 0;
+                s->pri_cand_mp_len[i] = 0;
             }
             /*endfor*/
         }
@@ -3155,8 +3177,8 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
             for (k = 0;  k < nb;  k++)
             {
                 bit = pri_descramble(s, &s->pri_cand_reg[i], (ii >> k) & 1);
-                if (n + k < 32)
-                    s->pri_cand_bits[i] |= ((uint32_t) bit << (n + k));
+                if (n + k < V34_PRI_CAND_BITS)
+                    s->pri_cand_bits[i][n + k] = (uint8_t) bit;
                 /*endif*/
                 /* J is sent repeatedly, so we can insist on two complete copies */
                 if (((0x8990 >> ((n + k) & 0xF)) & 1) != bit)
@@ -3168,8 +3190,37 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                 if ((n + k < 17  &&  !bit)  ||  (n + k == 17  &&  bit))
                     s->pri_cand_mask[i] &= ~0x4;
                 /*endif*/
+                if (n + k == 18)
+                {
+                    /* We have the type bit, so we know how long the MP is */
+                    s->pri_cand_mp_len[i] = (bit)  ?  187  :  85;
+                }
+                /*endif*/
             }
             /*endfor*/
+            n = nb*(s->pri_cand_count[i] + 1);
+            accept = false;
+            if (s->pri_cand_mask[i] & 0x4)
+            {
+                /* The frame sync is only 18 bits, and with the 16 point constellation part
+                   of each TRN symbol descrambles the same whichever way it is decoded, so
+                   the frame sync alone often matches somewhere in a long TRN. Insist on a
+                   complete MP with a good CRC. */
+                if (s->pri_cand_mp_len[i]  &&  n >= s->pri_cand_mp_len[i])
+                {
+                    if (pri_mp_check(s->pri_cand_bits[i], s->pri_cand_mp_len[i]) == 0)
+                        accept = true;
+                    else
+                        s->pri_cand_mask[i] &= ~0x4;
+                    /*endif*/
+                }
+                /*endif*/
+            }
+            else if (s->pri_cand_mask[i]  &&  n >= 32)
+            {
+                accept = true;
+            }
+            /*endif*/
             if (s->pri_cand_mask[i] == 0)
             {
                 /* This candidate is dead */
@@ -3179,12 +3230,13 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                 s->pri_cand_mask[i] = s->pri_cand_mask[s->pri_cand_n];
                 s->pri_cand_errors[i] = s->pri_cand_errors[s->pri_cand_n];
                 s->pri_cand_ref[i] = s->pri_cand_ref[s->pri_cand_n];
-                s->pri_cand_bits[i] = s->pri_cand_bits[s->pri_cand_n];
+                s->pri_cand_mp_len[i] = s->pri_cand_mp_len[s->pri_cand_n];
+                memcpy(s->pri_cand_bits[i], s->pri_cand_bits[s->pri_cand_n], V34_PRI_CAND_BITS);
                 continue;
             }
             /*endif*/
-            n = nb*(++s->pri_cand_count[i]);
-            if (((s->pri_cand_mask[i] & 0x4)  &&  n >= 18)  ||  n >= 32)
+            s->pri_cand_count[i]++;
+            if (accept)
             {
                 /* Enough bits match, so TRN ended where this candidate started */
                 span_log(s->logging, SPAN_LOG_FLOW,
@@ -3198,11 +3250,11 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                 s->pri_bit_history = 0xFFFFFFFF;
                 s->pri_ones_run = 0;
                 s->pri_mp_bit_count = 0;
-                bits = s->pri_cand_bits[i];
+                memcpy(cand_bits, s->pri_cand_bits[i], V34_PRI_CAND_BITS);
                 pri_set_stage(s, V34_PRI_RX_DIFF);
                 s->pri_count = n/nb;
-                for (k = 0;  k < n  &&  k < 32;  k++)
-                    pri_diff_bit(s, (bits >> k) & 1);
+                for (k = 0;  k < n  &&  k < V34_PRI_CAND_BITS  &&  s->pri_stage == V34_PRI_RX_DIFF;  k++)
+                    pri_diff_bit(s, cand_bits[k]);
                 /*endfor*/
                 return;
             }

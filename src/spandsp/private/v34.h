@@ -233,7 +233,8 @@ enum
 #define V34_PRI_EQ_LEN                      (V34_PRI_EQ_PRE_LEN + 1 + V34_PRI_EQ_POST_LEN)
 #define V34_PRI_EQ_BUF_MASK                 63
 #define V34_PRI_HISTORY                     32
-#define V34_PRI_CANDIDATES                  32
+#define V34_PRI_CANDIDATES                  64
+#define V34_PRI_CAND_BITS                   192
 
 typedef struct
 {
@@ -862,7 +863,8 @@ typedef struct
     int pri_cand_mask[V34_PRI_CANDIDATES];
     int pri_cand_errors[V34_PRI_CANDIDATES];
     int pri_cand_ref[V34_PRI_CANDIDATES];
-    uint32_t pri_cand_bits[V34_PRI_CANDIDATES];
+    uint8_t pri_cand_bits[V34_PRI_CANDIDATES][V34_PRI_CAND_BITS];
+    int pri_cand_mp_len[V34_PRI_CANDIDATES];
     /*! \brief True if the 16 point training constellation is being received */
     bool pri_trn16;
     /*! \brief True if the far end's J asked us to use the 16 point constellation in phase 4 */
