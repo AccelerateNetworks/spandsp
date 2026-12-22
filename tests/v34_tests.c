@@ -356,6 +356,220 @@ static void prbs_put_bit(prbs_state_t *p, int bit)
 }
 /*- End of function --------------------------------------------------------*/
 
+/* The half-duplex cycle test (V34_HDX_CYCLES=n). The modems pass numbered HDLC frames:
+   on the control channel each way, then on the primary channel from the source, then on
+   the control channel again, n times over, driven through v34_half_duplex_change_mode,
+   as a fax engine would. Every frame must arrive, in order. */
+#define HDX_CC_FRAMES       3
+#define HDX_PRI_FRAMES      12
+#define HDX_MAX_PHASES      64
+
+static int hdx_cycles = 0;
+static int hdx_phase = 0;
+static hdlc_tx_state_t hdx_hdlc_tx[2];
+static hdlc_rx_state_t hdx_hdlc_rx[2];
+static bool hdx_tx_idle[2];
+static bool hdx_queued[2];
+/* The HDLC transmitter holds one frame at a time, so the rest wait here */
+static int hdx_to_send[2];
+static int hdx_sent[2];
+static int hdx_frame_len[2];
+static int hdx_idle_chunks;
+/* Frames received, by phase and by sender */
+static int hdx_rx_frames[HDX_MAX_PHASES][2];
+static int hdx_rx_out_of_order = 0;
+static int hdx_rx_bad = 0;
+
+static void hdx_send_next(int who)
+{
+    uint8_t buf[256];
+    int j;
+    int i;
+
+    i = hdx_sent[who];
+    buf[0] = who;
+    buf[1] = hdx_phase;
+    buf[2] = i;
+    for (j = 3;  j < hdx_frame_len[who];  j++)
+        buf[j] = (uint8_t) (j*7 + i*13 + hdx_phase);
+    /*endfor*/
+    hdlc_tx_frame(&hdx_hdlc_tx[who], buf, hdx_frame_len[who]);
+    hdx_sent[who]++;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_underflow(void *user_data)
+{
+    int who;
+
+    who = prbs_index(user_data);
+    if (hdx_sent[who] < hdx_to_send[who])
+        hdx_send_next(who);
+    else
+        hdx_tx_idle[who] = true;
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_frame_handler(void *user_data, const uint8_t *buf, int len, int ok)
+{
+    int receiver;
+    int sender;
+
+    receiver = prbs_index(user_data);
+    sender = receiver ^ 1;
+    if (len < 0)
+    {
+        printf("HDX %s hdlc status %s\n", (receiver == 0)  ?  "caller"  :  "answerer", signal_status_to_str(len));
+        return;
+    }
+    /*endif*/
+    if (!ok)
+    {
+        hdx_rx_bad++;
+        printf("HDX %s bad frame, len %d\n", (receiver == 0)  ?  "caller"  :  "answerer", len);
+        return;
+    }
+    /*endif*/
+    if (len < 3  ||  buf[0] != sender  ||  buf[1] >= HDX_MAX_PHASES)
+    {
+        hdx_rx_bad++;
+        printf("HDX %s unexpected frame, len %d\n", (receiver == 0)  ?  "caller"  :  "answerer", len);
+        return;
+    }
+    /*endif*/
+    if (buf[2] != hdx_rx_frames[buf[1]][sender])
+        hdx_rx_out_of_order++;
+    /*endif*/
+    hdx_rx_frames[buf[1]][sender]++;
+    printf("HDX %s got frame phase %d seq %d len %d\n", (receiver == 0)  ?  "caller"  :  "answerer", buf[1], buf[2], len);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_queue_frames(int who, int n, int len)
+{
+    hdx_to_send[who] = n;
+    hdx_sent[who] = 0;
+    hdx_frame_len[who] = len;
+    hdx_tx_idle[who] = false;
+    /* T.30 Annex F asks for at least 2 flags before the first frame. Send a few more, as
+       the far end's HDLC receiver needs 2 flags to find the framing. */
+    hdlc_tx_flags(&hdx_hdlc_tx[who], 8);
+    hdx_send_next(who);
+    hdx_queued[who] = true;
+    printf("HDX phase %d: %s queued %d frames\n", hdx_phase, (who == 0)  ?  "caller"  :  "answerer", n);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_cycle_step(void)
+{
+    v34_state_t *m[2];
+    int src;
+    int rcp;
+
+    if (hdx_cycles <= 0  ||  hdx_phase >= 2*hdx_cycles + 1)
+        return;
+    /*endif*/
+    m[0] = &v34_caller;
+    m[1] = &v34_answerer;
+    src = (m[0]->half_duplex_source == V34_HALF_DUPLEX_SOURCE)  ?  0  :  1;
+    rcp = src ^ 1;
+    if ((hdx_phase & 1) == 0)
+    {
+        /* A control channel phase. Each side sends its frames once its control channel is up. */
+        if (!hdx_queued[0]  &&  m[0]->tx.stage == V34_TX_STAGE_HDX_CC_DATA)
+            hdx_queue_frames(0, HDX_CC_FRAMES, 20);
+        /*endif*/
+        if (!hdx_queued[1]  &&  m[1]->tx.stage == V34_TX_STAGE_HDX_CC_DATA)
+            hdx_queue_frames(1, HDX_CC_FRAMES, 20);
+        /*endif*/
+        if (hdx_rx_frames[hdx_phase][0] >= HDX_CC_FRAMES  &&  hdx_rx_frames[hdx_phase][1] >= HDX_CC_FRAMES)
+        {
+            if (hdx_phase == 2*hdx_cycles)
+            {
+                printf("HDX phase %d done, all cycles complete\n", hdx_phase);
+                hdx_phase++;
+                return;
+            }
+            /*endif*/
+            printf("HDX phase %d done, switching to the primary channel\n", hdx_phase);
+            if (v34_half_duplex_change_mode(m[rcp], V34_HALF_DUPLEX_PRIMARY_CHANNEL))
+                printf("HDX recipient refused the change to the primary channel\n");
+            /*endif*/
+            if (v34_half_duplex_change_mode(m[src], V34_HALF_DUPLEX_PRIMARY_CHANNEL))
+                printf("HDX source refused the change to the primary channel\n");
+            /*endif*/
+            hdx_phase++;
+            hdx_queued[0] = false;
+            hdx_queued[1] = false;
+            hdx_idle_chunks = 0;
+        }
+        /*endif*/
+    }
+    else
+    {
+        /* A primary channel phase. The source sends its frames once data mode starts, and
+           turns the primary channel off when it has sent them. */
+        if (!hdx_queued[src]  &&  m[src]->tx.stage == V34_TX_STAGE_DATA)
+            hdx_queue_frames(src, HDX_PRI_FRAMES, 200);
+        /*endif*/
+        if (hdx_queued[src]  &&  hdx_tx_idle[src])
+        {
+            if (++hdx_idle_chunks == 2)
+            {
+                printf("HDX phase %d sent, switching to the control channel\n", hdx_phase);
+                if (v34_half_duplex_change_mode(m[src], V34_HALF_DUPLEX_CONTROL_CHANNEL))
+                    printf("HDX source refused the change to the control channel\n");
+                /*endif*/
+                hdx_phase++;
+                hdx_queued[0] = false;
+                hdx_queued[1] = false;
+            }
+            /*endif*/
+        }
+        /*endif*/
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_report(void)
+{
+    int p;
+    int src;
+    int expected;
+    int missing;
+
+    if (hdx_cycles <= 0)
+        return;
+    /*endif*/
+    src = (v34_caller.half_duplex_source == V34_HALF_DUPLEX_SOURCE)  ?  0  :  1;
+    missing = 0;
+    for (p = 0;  p <= 2*hdx_cycles;  p++)
+    {
+        if ((p & 1) == 0)
+        {
+            printf("HDX phase %d (control channel): caller->answerer %d/%d, answerer->caller %d/%d\n", p, hdx_rx_frames[p][0], HDX_CC_FRAMES, hdx_rx_frames[p][1], HDX_CC_FRAMES);
+            missing += (HDX_CC_FRAMES - hdx_rx_frames[p][0]) + (HDX_CC_FRAMES - hdx_rx_frames[p][1]);
+        }
+        else
+        {
+            expected = HDX_PRI_FRAMES;
+            printf("HDX phase %d (primary channel, %s sends): %d/%d\n", p, (src == 0)  ?  "caller"  :  "answerer", hdx_rx_frames[p][src], expected);
+            missing += expected - hdx_rx_frames[p][src] + hdx_rx_frames[p][src ^ 1];
+        }
+        /*endif*/
+    }
+    /*endfor*/
+    printf("HDX cycles %d: %s (%d frames missing or extra, %d out of order, %d bad)\n",
+           hdx_cycles,
+           (missing == 0  &&  hdx_rx_out_of_order == 0  &&  hdx_rx_bad == 0)  ?  "PASSED"  :  "FAILED",
+           missing,
+           hdx_rx_out_of_order,
+           hdx_rx_bad);
+}
+/*- End of function --------------------------------------------------------*/
+
 static int v34_get_aux_bit(void *user_data)
 {
     int bit;
@@ -376,6 +590,12 @@ static int v34_get_bit(void *user_data)
 {
     int bit;
 
+    if (hdx_cycles > 0)
+    {
+        prbs[prbs_index(user_data)].tx_bits++;
+        return hdlc_tx_get_bit(&hdx_hdlc_tx[prbs_index(user_data)]);
+    }
+    /*endif*/
     bit = prbs_get_bit(&prbs[prbs_index(user_data)]);
     tx_buf[tx_ptr++] = bit;
     if (tx_ptr >= 1000)
@@ -393,6 +613,18 @@ static void v34_put_bit(void *user_data, int bit)
     complexf_t *coeffs;
 #endif
 
+    if (hdx_cycles > 0)
+    {
+        if (bit < 0)
+            printf("V.34 %s rx status is %s (%d)\n", (user_data == (void *) &v34_caller)  ?  "caller"  :  "answerer", signal_status_to_str(bit), bit);
+        /*endif*/
+        if (bit >= 0)
+            prbs[prbs_index(user_data) ^ 1].rx_bits++;
+        /*endif*/
+        hdlc_rx_put_bit(&hdx_hdlc_rx[prbs_index(user_data)], bit);
+        return;
+    }
+    /*endif*/
     if (bit < 0)
     {
         /* Special conditions */
@@ -982,6 +1214,20 @@ int main(int argc, char *argv[])
         exit(2);
     }
     /*endif*/
+    if (!duplex  &&  getenv("V34_HDX_CYCLES"))
+    {
+        hdx_cycles = atoi(getenv("V34_HDX_CYCLES"));
+        if (hdx_cycles > (HDX_MAX_PHASES - 1)/2)
+            hdx_cycles = (HDX_MAX_PHASES - 1)/2;
+        /*endif*/
+        for (i = 0;  i < 2;  i++)
+        {
+            hdlc_tx_init(&hdx_hdlc_tx[i], false, 2, false, hdx_underflow, (i == 0)  ?  (void *) &v34_caller  :  (void *) &v34_answerer);
+            hdlc_rx_init(&hdx_hdlc_rx[i], false, true, 2, hdx_frame_handler, (i == 0)  ?  (void *) &v34_caller  :  (void *) &v34_answerer);
+        }
+        /*endfor*/
+    }
+    /*endif*/
     caller_phase = 0;
     answerer_phase = 0;
     for (total_samples = 0;  total_samples < max_seconds*SAMPLE_RATE;  total_samples += SAMPLES_PER_CHUNK)
@@ -1121,6 +1367,7 @@ int main(int argc, char *argv[])
             out_amp[2*i + 1] = 0;
         /*endfor*/
 
+        hdx_cycle_step();
         if (log_audio)
         {
             outframes = sf_writef_short(outhandle, out_amp, SAMPLES_PER_CHUNK);
@@ -1146,6 +1393,7 @@ int main(int argc, char *argv[])
     /* prbs[0] is sent by the caller and checked by the answerer, and prbs[1] the reverse */
     printf("Data caller->answerer: %d bits sent, %d bits checked, %d errors\n", prbs[0].tx_bits, prbs[0].rx_bits, prbs[0].rx_errors);
     printf("Data answerer->caller: %d bits sent, %d bits checked, %d errors\n", prbs[1].tx_bits, prbs[1].rx_bits, prbs[1].rx_errors);
+    hdx_report();
     return 0;
 }
 /*- End of function --------------------------------------------------------*/
