@@ -858,6 +858,10 @@ typedef struct
     complexf_t pri_eq_buf[V34_PRI_EQ_BUF_MASK + 1];
     int pri_eq_step;
     float pri_eq_delta;
+    /*! \brief The equalizer step size set at the S to S-bar transition. TRN reduces the
+               step from this, so a TRN with no S before it (the caller's phase 4 TRN
+               follows J') does not reduce it twice. */
+    float pri_eq_delta_base;
     /*! \brief The equalizer step size kept from phase 3, for phase 4 */
     float pri_eq_delta_save;
     /*! \brief Average power of the T/2 samples entering the equalizer */

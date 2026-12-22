@@ -3284,6 +3284,7 @@ static void pri_s_search(v34_rx_state_t *s, int half, const complexf_t *z)
             /*endfor*/
             /* Normalised LMS step, for the power at the equalizer input */
             s->pri_eq_delta = PRI_EQ_DELTA/(V34_PRI_EQ_LEN*s->pri_in_power + 1.0e-20f);
+            s->pri_eq_delta_base = s->pri_eq_delta;
         }
         /*endif*/
         span_log(s->logging, SPAN_LOG_FLOW, "Rx - S to S-bar transition (gain %.4f, phase %.1f deg)\n", sqrtf(e), atan2f(r.im, r.re)*180.0f/(float) M_PI);
@@ -3465,7 +3466,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
         /* Once the equalizer has settled, use a smaller step, to reduce the noise the
            adaptation itself adds */
         if (s->pri_count == PRI_TRN_FINE_SYMBOLS)
-            s->pri_eq_delta *= PRI_EQ_FINE_FACTOR;
+            s->pri_eq_delta = s->pri_eq_delta_base*PRI_EQ_FINE_FACTOR;
         /*endif*/
         err = pri_eq_tune(s, z, &target);
         pri_track_carrier(s, z, &target);
@@ -3743,7 +3744,20 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
             {
                 s->signal_present = false;
                 span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel signal down (%s)\n", pri_stage_to_str(s->pri_stage));
-                if (s->pri_stage != V34_PRI_RX_WAIT_S  &&  s->pri_stage != V34_PRI_RX_IDLE)
+                if (s->pri_stage == V34_PRI_RX_DATA)
+                {
+                    /* The end of the data. Stop, rather than let the equalizer and the
+                       decoder chew on noise. */
+                    span_log(s->logging,
+                             SPAN_LOG_FLOW,
+                             "Rx - data mode ended, %d symbols, %d bits, MSE %.2fdB\n",
+                             s->data_symbols,
+                             s->data_bits,
+                             10.0f*log10f(s->data_mse + 1.0e-10f));
+                    s->put_bit(s->put_bit_user_data, SIG_STATUS_CARRIER_DOWN);
+                    pri_set_stage(s, V34_PRI_RX_IDLE);
+                }
+                else if (s->pri_stage != V34_PRI_RX_WAIT_S  &&  s->pri_stage != V34_PRI_RX_IDLE)
                 {
                     s->pri_events |= V34_PRI_EVENT_SIGNAL_LOST;
                 }
@@ -3810,6 +3824,7 @@ void v34_rx_primary_channel_start(v34_rx_state_t *s, int baud_rate, int high_car
     /* We always ask for 4 point TRN in our J */
     s->pri_request_trn16 = false;
     s->pri_eq_delta_save = 0.0f;
+    s->pri_eq_delta_base = 0.0f;
     s->pri_in_power = 0.0f;
     s->pri_half = 0;
     s->pri_last_quadrant = 0;
