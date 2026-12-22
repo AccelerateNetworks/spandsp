@@ -51,6 +51,7 @@
 #include "spandsp/telephony.h"
 #include "spandsp/alloc.h"
 #include "spandsp/fast_convert.h"
+#include "spandsp/saturated.h"
 #include "spandsp/logging.h"
 #include "spandsp/bit_operations.h"
 #include "spandsp/bitstream.h"
@@ -1247,25 +1248,6 @@ float v34_data_constellation_power(const v34_parameters_t *parms)
 }
 /*- End of function --------------------------------------------------------*/
 
-static complexi16_t v34_non_linear_encoder(complexi16_t *pre)
-{
-    int32_t zeta;
-    int32_t x;
-    complexi16_t post;
-
-    /* V.34/9.7 for the 0.3125 case */
-    /* 341/2048 is 1/6 */
-    zeta = ((((int32_t) pre->re*(int32_t) pre->re + (int32_t) pre->im*(int32_t) pre->im + 0x800) >> 12)*341 + 0x800) >> 12;
-    /* 15127/16384 is 0.92328 */
-    /* 19661/65536 is 6*6/120 */
-    x = (zeta*zeta + 0x2000) >> 14;
-    x = (zeta + ((x*19661) >> 16)*15127 + 0x4000) >> 14;
-    post.re = (int16_t) ((int32_t) pre->re*x >> 14);
-    post.im = (int16_t) ((int32_t) pre->im*x >> 14);
-    return post;
-}
-/*- End of function --------------------------------------------------------*/
-
 static complexi16_t rotate90_clockwise(complexi16_t *x, int quads)
 {
     complexi16_t y;
@@ -1486,9 +1468,8 @@ SPAN_DECLARE(int) v34_get_mapping_frame(v34_tx_state_t *s, int16_t bits[16])
 
         /* Table 11/V.34 step 3/8, 9.6.2/V.34 items 1 and 2 */
         s->p = precoder_tx_filter(s);
-        if (s->use_non_linear_encoder)
-            s->p = v34_non_linear_encoder(&s->p);
-        /*endif*/
+        /* The non-linear encoder (V.34/9.7) works on x(n) as it is sent, and is applied
+           as the symbols are modulated. It does not affect the precoder. */
         c_prev = s->c;
         /* Table 11/V.34 step 3/8, 9.6.2/V.34 item 3 */
         s->c = quantize_tx(s, &s->p);
@@ -2564,13 +2545,20 @@ static void prepare_mp(v34_state_t *s)
     if (n > (s->tx.bit_rate >> 1) + 1)
         n = (s->tx.bit_rate >> 1) + 1;
     /*endif*/
-    s->tx.mp.type = 0;
+    /* What we ask the far end transmitter to do. Precoding coefficients need an MP type 1. */
+    s->tx.mp.type = (s->tx.request_precoder[0].re  ||  s->tx.request_precoder[0].im
+                     ||
+                     s->tx.request_precoder[1].re  ||  s->tx.request_precoder[1].im
+                     ||
+                     s->tx.request_precoder[2].re  ||  s->tx.request_precoder[2].im)  ?  1  :  0;
+    memcpy(s->tx.mp.precoder_coeffs, s->tx.request_precoder, sizeof(s->tx.mp.precoder_coeffs));
     s->tx.mp.bit_rate_c_to_a = n;
     s->tx.mp.bit_rate_a_to_c = n;
     s->tx.mp.aux_channel_supported = 0;
-    s->tx.mp.trellis_size = 0;
-    s->tx.mp.use_non_linear_encoder = 0;
-    s->tx.mp.expanded_shaping = 0;
+    /* Our receiver only has a 16 state Viterbi decoder */
+    s->tx.mp.trellis_size = s->tx.request_trellis;
+    s->tx.mp.use_non_linear_encoder = s->tx.request_nl;
+    s->tx.mp.expanded_shaping = s->tx.request_expanded;
     s->tx.mp.mp_acknowledged = 0;
     s->tx.mp.signalling_rate_mask = (1 << n) - 1;
     s->tx.mp.asymmetric_rates_allowed = 0;
@@ -2631,6 +2619,8 @@ static complex_sig_t get_data_baud(v34_state_t *s)
     complex_sig_t x;
     float re;
     float im;
+    float zeta;
+    float phi;
 
     if (s->tx.data_sym_ptr >= 8)
     {
@@ -2648,8 +2638,19 @@ static complex_sig_t get_data_baud(v34_state_t *s)
     }
     /*endif*/
     /* The mapper output is in Q9.7 grid units */
-    re = FP_Q9_7_TO_F(s->tx.data_syms[2*s->tx.data_sym_ptr])*s->tx.data_gain;
-    im = FP_Q9_7_TO_F(s->tx.data_syms[2*s->tx.data_sym_ptr + 1])*s->tx.data_gain;
+    re = FP_Q9_7_TO_F(s->tx.data_syms[2*s->tx.data_sym_ptr]);
+    im = FP_Q9_7_TO_F(s->tx.data_syms[2*s->tx.data_sym_ptr + 1]);
+    if (s->tx.use_non_linear_encoder)
+    {
+        /* V.34/9.7, with theta = 0.3125. The average energy is that of the constellation. */
+        zeta = 0.3125f*(re*re + im*im)/s->tx.data_energy;
+        phi = 1.0f + zeta/6.0f + zeta*zeta/120.0f;
+        re *= phi;
+        im *= phi;
+    }
+    /*endif*/
+    re *= s->tx.data_gain;
+    im *= s->tx.data_gain;
     s->tx.data_sym_ptr++;
     x = complex_sig_set(TRAINING_SCALE(re), TRAINING_SCALE(im));
     return x;
@@ -2675,7 +2676,7 @@ static void b1_baud_init(v34_state_t *s)
     s->tx.data_gain = TRAINING_AMP/sqrtf(v34_data_constellation_power(&s->tx.parms));
     span_log(&s->logging,
              SPAN_LOG_FLOW,
-             "Tx - B1, %dbps, b %d, k %d, q %d, m %d, p %d, j %d, r %d, gain %f\n",
+             "Tx - B1, %dbps, b %d, k %d, q %d, m %d, p %d, j %d, r %d, gain %f, trellis %d, non-linear %d, precoder %d\n",
              s->tx.parms.bit_rate,
              s->tx.parms.b,
              s->tx.parms.k,
@@ -2684,7 +2685,10 @@ static void b1_baud_init(v34_state_t *s)
              s->tx.parms.p,
              s->tx.parms.j,
              s->tx.parms.r,
-             s->tx.data_gain);
+             s->tx.data_gain,
+             s->rx.mp.trellis_size,
+             s->rx.mp.use_non_linear_encoder,
+             s->rx.mp.type);
     /* V.34/10.1.3.1: the scrambler, trellis encoder, differential encoder and precoder
        start from zero for B1 */
     s->tx.scramble_reg = 0;
@@ -2694,8 +2698,28 @@ static void b1_baud_init(v34_state_t *s)
     s->tx.c = complex_seti16(0, 0);
     s->tx.p = complex_seti16(0, 0);
     memset(s->tx.x, 0, sizeof(s->tx.x));
-    memset(s->tx.precoder_coeffs, 0, sizeof(s->tx.precoder_coeffs));
-    s->tx.use_non_linear_encoder = false;
+    /* The far end's MP says how we must precode and encode (V.34/11.4.1.x MP bits 29:32
+       and the type 1 coefficients) */
+    if (s->rx.mp.type == 1)
+        memcpy(s->tx.precoder_coeffs, s->rx.mp.precoder_coeffs, sizeof(s->tx.precoder_coeffs));
+    else
+        memset(s->tx.precoder_coeffs, 0, sizeof(s->tx.precoder_coeffs));
+    /*endif*/
+    s->tx.use_non_linear_encoder = s->rx.mp.use_non_linear_encoder;
+    s->tx.data_energy = v34_data_constellation_power(&s->tx.parms);
+    switch (s->rx.mp.trellis_size)
+    {
+    case 1:
+        s->tx.conv_encode_table = v34_conv32_encode_table;
+        break;
+    case 2:
+        s->tx.conv_encode_table = v34_conv64_encode_table;
+        break;
+    default:
+        s->tx.conv_encode_table = v34_conv16_encode_table;
+        break;
+    }
+    /*endswitch*/
     s->tx.s_bit_cnt = 0;
     s->tx.aux_bit_cnt = 0;
     s->tx.step_2d = 0;
@@ -3052,8 +3076,9 @@ V34_DEBUG_PRINTF("V.34 baud %10.5f %10.5f - %10.5f\n", s->tx.rrc_filter_re[s->tx
         x.im = vec_circular_dot_prodf(s->tx.rrc_filter_im, shaper[num - 1 - s->tx.baud_phase], V34_TX_FILTER_STEPS, s->tx.rrc_filter_step);
         /* Now create and modulate the carrier */
         z = dds_complexf(&(s->tx.carrier_phase), s->tx.v34_carrier_phase_rate);
-        /* Don't bother saturating. We should never clip. */
-        amp[sample] = (int16_t) lfastrintf((x.re*z.re - x.im*z.im)*s->tx.gain);
+        /* Data mode peaks (non-linear encoding, large constellations) can exceed the
+           range, so saturate rather than let the value wrap */
+        amp[sample] = fsaturatef((x.re*z.re - x.im*z.im)*s->tx.gain);
 #endif
 V34_DEBUG_PRINTF("V.34 sample %d\n", amp[sample]);
     }

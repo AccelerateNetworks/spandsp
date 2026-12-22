@@ -484,6 +484,15 @@ typedef struct
     int b1_mapping_frames;
     /*! \brief Scales grid units to the transmitted level */
     float data_gain;
+    /*! \brief The average energy of the data constellation, in grid units */
+    float data_energy;
+    /*! \brief What our MP asks of the far end transmitter. Non-zero precoder
+               coefficients make it an MP type 1. */
+    complexi16_t request_precoder[3];
+    bool request_nl;
+    /*! \brief The trellis code our MP asks the far end to use (V34_TRELLIS_16/32/64) */
+    int request_trellis;
+    bool request_expanded;
 
     uint8_t txbuf[50];
     int txbits;
@@ -564,21 +573,17 @@ typedef struct
 typedef struct
 {
     /*! \brief Viterbi trellis state table
-               16 4D symbols deep, with 16 states each
-               Each state has 4 entries: cumulative path metric, and prev. path pointer, x, y
-               circularly addressed */
+               16 4D symbols deep, with up to 64 states each, circularly addressed */
     struct
     {
         /*! \brief Cumulative path metric */
-        uint32_t cumulative_path_metric[16];
+        uint32_t cumulative_path_metric[64];
         /*! \brief Previous path pointer */
-        uint16_t previous_path_ptr[16];
-        uint16_t pts[16];
-        uint16_t branch_error_x[8];
-        /*! \brief Branches of the x and y coords of the points in the eight 4D subsets
-                   to which a sequence of 2D points has been sliced.
-                   indexed from 0 to 15 --> 8 points for 16 past 4D symbols */
-        complexi16_t bb[2][8];
+        uint8_t previous_path_ptr[64];
+        /*! \brief The branch taken into each state */
+        uint8_t pts[64];
+        /*! \brief The pair of 2D points for each of up to 32 branches (4D subsets) */
+        complexi16_t bb[2][32];
     } vit[16];
     /*! \brief Latest viterbi table slot. */
     int ptr;
@@ -586,13 +591,24 @@ typedef struct
     int windup;
     int16_t curr_min_state;
 
-    int16_t error[2][4];
+    /*! \brief The nearest point in each of the eight 2D subsets of Figure 9/V.34, for the
+               two 2D symbols of a 4D symbol, indexed by subset label */
+    complexi16_t xy8[2][8];
+    /*! \brief The squared errors to those points */
+    int32_t error[2][8];
 
-    /*! \brief Eight 4D squared branch errors for each of 8 4D subsets.
-               Indexed array for indexing from viterbi lookup table */
-    uint16_t branch_error[8];
+    /*! \brief Squared 4D branch errors, indexed by branch ((Y4321 & mask) << 1) | Y0 */
+    uint32_t branch_error[32];
 
-    const conv_decode_table_t *conv_decode_table;
+    /*! \brief The number of trellis states (16, 32 or 64) */
+    int states;
+    /*! \brief The number of branches into each state (4, 8 or 16) */
+    int inputs;
+    /*! \brief The bits of Y4321 that the code uses */
+    int y_mask;
+    /*! \brief Predecessor state, and branch, for each input into each state */
+    uint8_t pred_state[64][16];
+    uint8_t pred_branch[64][16];
 } viterbi_t;
 
 typedef struct
@@ -692,6 +708,8 @@ typedef struct
     float data_energy;
     /*! \brief True if the far end transmitter uses the non-linear encoder (V.34/9.7) */
     bool data_nl;
+    /*! \brief The last three decided x(n), in Q9.7, for the precoder in the slicer */
+    complexi16_t data_xq[3];
     /*! \brief True while B1 is being received */
     bool b1_active;
     int b1_bits;

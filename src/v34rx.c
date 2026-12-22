@@ -52,6 +52,7 @@
 #include "spandsp/telephony.h"
 #include "spandsp/alloc.h"
 #include "spandsp/fast_convert.h"
+#include "spandsp/saturated.h"
 #include "spandsp/logging.h"
 #include "spandsp/bit_operations.h"
 #include "spandsp/bitstream.h"
@@ -481,6 +482,17 @@ static int16_t get_binary_subset_label(complexi16_t *pos)
 }
 /*- End of function --------------------------------------------------------*/
 
+/* The subset label of a point on the odd grid that is held in Q9.7 */
+static int v34_point_label(const complexi16_t *pos)
+{
+    complexi16_t p;
+
+    p.re = pos->re >> 7;
+    p.im = pos->im >> 7;
+    return get_binary_subset_label(&p);
+}
+/*- End of function --------------------------------------------------------*/
+
 static complexi16_t quantize_rx(v34_rx_state_t *s, complexi16_t *x)
 {
     complexi16_t y;
@@ -641,72 +653,70 @@ static void quantize_n_ways(complexi16_t xy[], complexi16_t *yt)
 }
 /*- End of function --------------------------------------------------------*/
 
-static void viterbi_calculate_candidate_errors(int16_t error[4], complexi16_t xy[4], complexi16_t *yt)
+static void viterbi_calculate_candidate_errors(viterbi_t *s, int which, complexi16_t xy[4], complexi16_t *yt)
 {
     int i;
+    int label;
+    complexi16_t pt;
+    complexi16_t alt;
     complexi32_t diff;
-    int32_t err;
 
-    /* Calculate the errors between yt and the four 2D candidates. Errors are stored as 6:10 */
-//printf("CIC");
+    /* xy[] holds the nearest point in each of the 4 cosets of 4Z^2 on the odd grid. Each of
+       those splits into two of the 8 subsets of Figure 9/V.34, as a checkerboard. The nearest
+       point of the other half is one of the 4 neighbours, at a distance of 4. Errors are
+       stored as 6:10 */
     for (i = 0;  i < 4;  i++)
     {
-        diff.re = (int32_t) xy[i].re - yt->re;
-        diff.im = (int32_t) xy[i].im - yt->im;
-        err = diff.re*diff.re + diff.im*diff.im;
-        error[i] = err >> 4;
-//printf(" %3d", error[i]);
+        pt = xy[i];
+        diff.re = (int32_t) yt->re - pt.re;
+        diff.im = (int32_t) yt->im - pt.im;
+        alt = pt;
+        if (abs(diff.re) >= abs(diff.im))
+            alt.re += (diff.re >= 0)  ?  FP_Q9_7(4)  :  -FP_Q9_7(4);
+        else
+            alt.im += (diff.im >= 0)  ?  FP_Q9_7(4)  :  -FP_Q9_7(4);
+        /*endif*/
+        label = v34_point_label(&pt);
+        s->xy8[which][label] = pt;
+        s->error[which][label] = (diff.re*diff.re + diff.im*diff.im) >> 4;
+        diff.re = (int32_t) yt->re - alt.re;
+        diff.im = (int32_t) yt->im - alt.im;
+        label = v34_point_label(&alt);
+        s->xy8[which][label] = alt;
+        s->error[which][label] = (diff.re*diff.re + diff.im*diff.im) >> 4;
     }
     /*endfor*/
-//printf("\n");
 }
 /*- End of function --------------------------------------------------------*/
 
-static void viterbi_calculate_branch_errors(viterbi_t *s, complexi16_t xy[2][4], int invert)
+static void viterbi_calculate_branch_errors(viterbi_t *s, int invert)
 {
-    static const uint8_t kk[8][4] =
-    {
-        {0, 0, 2, 2},
-        {0, 1, 2, 3},
-        {0, 2, 2, 0},
-        {0, 3, 2, 1},
-        {1, 1, 3, 3},
-        {1, 2, 3, 0},
-        {1, 3, 3, 1},
-        {1, 0, 3, 2}
-    };
+    int s0;
+    int s1;
     int br;
-    int n;
-    int inv;
-    int error0;
-    int error1;
-    int smaller;
-    int k0;
-    int k1;
+    int32_t err;
 
-    inv = (invert)  ?  1  :  0;
-    for (br = 0;  br < 8;  br++)
+    /* Each pair of 2D subset labels gives [Y4, Y3, Y2, Y1] by Table 13/V.34. The bit that
+       carries Y0 is bit 0 of the two labels exclusive-ored, and a superframe inversion (V0)
+       flips it (V.34/9.6.3). */
+    for (br = 0;  br < 32;  br++)
+        s->branch_error[br] = UINT32_MAX;
+    /*endfor*/
+    for (s0 = 0;  s0 < 8;  s0++)
     {
-        n = br ^ inv;
-        error0 = s->error[0][kk[n][0]] + s->error[1][kk[n][1]];
-        error1 = s->error[0][kk[n][2]] + s->error[1][kk[n][3]];
-        if (error0 < error1)
+        for (s1 = 0;  s1 < 8;  s1++)
         {
-            smaller = error0;
-            k0 = kk[n][0];
-            k1 = kk[n][1];
+            br = ((conv_encode_input[s0][s1] & s->y_mask) << 1) | (((s0 ^ s1) & 1) ^ (invert & 1));
+            err = s->error[0][s0] + s->error[1][s1];
+            if ((uint32_t) err < s->branch_error[br])
+            {
+                s->branch_error[br] = err;
+                s->vit[s->ptr].bb[0][br] = s->xy8[0][s0];
+                s->vit[s->ptr].bb[1][br] = s->xy8[1][s1];
+            }
+            /*endif*/
         }
-        else
-        {
-            smaller = error1;
-            k0 = kk[n][2];
-            k1 = kk[n][3];
-        }
-        /*endif*/
-        s->branch_error[br] = smaller;
-        s->vit[s->ptr].branch_error_x[br] = smaller;
-        s->vit[s->ptr].bb[0][br] = xy[0][k0];
-        s->vit[s->ptr].bb[1][br] = xy[1][k1];
+        /*endfor*/
     }
     /*endfor*/
 }
@@ -714,38 +724,31 @@ static void viterbi_calculate_branch_errors(viterbi_t *s, complexi16_t xy[2][4],
 
 static void viterbi_update_path_metrics(viterbi_t *s)
 {
-    int16_t i;
-    int16_t j;
-    int16_t prev_state;
-    int16_t branch;
+    int i;
+    int j;
+    int prev_state;
+    int branch;
     uint32_t curr_min_metric;
     uint32_t min_metric;
     uint32_t metric;
-    uint16_t min_state;
-    uint16_t min_branch;
+    int min_state;
+    int min_branch;
     int prev_ptr;
 
     curr_min_metric = UINT32_MAX;
-    /* Loop through each state */
     prev_ptr = (s->ptr - 1) & 0xF;
-    for (i = 0;  i < 16;  i++)
+    /* Loop through each state */
+    for (i = 0;  i < s->states;  i++)
     {
         min_metric = UINT32_MAX;
         min_state = 0;
         min_branch = 0;
         /* Loop through each possible branch from the previous state */
-        for (j = 0;  j < 4;  j++)
+        for (j = 0;  j < s->inputs;  j++)
         {
-            prev_state = s->conv_decode_table[i][j] >> 3;
-            branch = s->conv_decode_table[i][j] & 0x7;
+            prev_state = s->pred_state[i][j];
+            branch = s->pred_branch[i][j];
             metric = s->vit[prev_ptr].cumulative_path_metric[prev_state] + s->branch_error[branch];
-
-//if (metric == 0)
-//    printf("HHH %p metric is zero - %2d %2d %2d %2d %2d\n", s, prev_ptr, i, j, prev_state, branch);
-///*endif*/
-//if (s->branch_error[branch] == 0)
-//    printf("HHX %p metric is zero - %2d %2d %2d %2d %2d\n", s, prev_ptr, i, j, prev_state, branch);
-///*endif*/
             if (metric < min_metric)
             {
                 min_metric = metric;
@@ -766,15 +769,66 @@ static void viterbi_update_path_metrics(viterbi_t *s)
         /*endif*/
     }
     /*endfor*/
-//printf("GGG %p min metric %d, state %d\n", s, curr_min_metric, s->curr_min_state);
-//printf("JJJ %p ", s);
-    for (i = 0;  i < 16;  i++)
-    {
+    for (i = 0;  i < s->states;  i++)
         s->vit[s->ptr].cumulative_path_metric[i] -= curr_min_metric;
-//printf("%4d ", s->cumulative_path_metric[s->ptr][i]);
+    /*endfor*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void viterbi_init(viterbi_t *s, int trellis_size)
+{
+    const uint8_t (*enc)[16];
+    int states;
+    int mask;
+    int st;
+    int y;
+    int next;
+    int n[64];
+
+    /* Build the trellis from the encoder table of Figure 10, 11 or 12/V.34. A branch from
+       a state carries the input Y4321 and the Y0 that state gives (bit 0 of the state). */
+    switch (trellis_size)
+    {
+    case V34_TRELLIS_32:
+        enc = v34_conv32_encode_table;
+        states = 32;
+        /* Y3 is not used */
+        mask = 0xB;
+        break;
+    case V34_TRELLIS_64:
+        enc = v34_conv64_encode_table;
+        states = 64;
+        mask = 0xF;
+        break;
+    default:
+        enc = v34_conv16_encode_table;
+        states = 16;
+        mask = 0x3;
+        break;
+    }
+    /*endswitch*/
+    s->states = states;
+    s->y_mask = mask;
+    memset(n, 0, sizeof(n));
+    for (st = 0;  st < states;  st++)
+    {
+        for (y = 0;  y < 16;  y++)
+        {
+            if ((y & mask) != y)
+                continue;
+            /*endif*/
+            next = enc[st][y];
+            s->pred_state[next][n[next]] = st;
+            s->pred_branch[next][n[next]] = (y << 1) | (st & 1);
+            n[next]++;
+        }
+        /*endfor*/
     }
     /*endfor*/
-//printf("\n");
+    s->inputs = n[0];
+    memset(s->vit, 0, sizeof(s->vit));
+    s->ptr = 0;
+    s->windup = 15;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -792,15 +846,6 @@ static void viterbi_trace_back(viterbi_t *s, complexi16_t y[2])
     {
         next_state = s->vit[i].previous_path_ptr[next_state];
 //printf(" %2d", next_state);
-    }
-    /*endfor*/
-    for (i = 0;  i < 8;  i++)
-    {
-        if (s->vit[last_baud].branch_error_x[i] == 0)
-        {
-            branch = i;
-            break;
-        }
     }
     /*endfor*/
     branch = s->vit[last_baud].pts[next_state];
@@ -3010,9 +3055,9 @@ static void pri_data_start(v34_rx_state_t *s)
         memset(s->h, 0, sizeof(s->h));
     /*endif*/
     memset(s->ww, 0, sizeof(s->ww));
-    memset(s->viterbi.vit, 0, sizeof(s->viterbi.vit));
-    s->viterbi.ptr = 0;
-    s->viterbi.windup = 15;
+    memset(s->data_xq, 0, sizeof(s->data_xq));
+    /* Our MP told the far end which trellis code to use */
+    viterbi_init(&s->viterbi, s->local_mp.trellis_size);
     s->vit_in_4d = 0;
     s->vit_v0_index = 2*(s->parms.j - 1);
     s->s_bit_cnt = 0;
@@ -3055,26 +3100,78 @@ static void pri_data_symbol(v34_rx_state_t *s, const complexf_t *z)
     complexf_t target;
     complexf_t err;
     complexf_t g;
+    complexf_t pp;
+    complexi32_t sum;
+    complexi16_t pq;
     float gx;
     float gy;
     float phi;
+    float zeta;
+    float r;
+    float rr;
     int i;
 
     g = complex_setf(z->re*s->data_scale, z->im*s->data_scale);
     if (s->data_nl)
     {
-        /* Undo the non-linear encoder. Phi grows with the energy of the point before
-           encoding, so find that point by iteration. */
-        phi = 1.0f;
-        for (i = 0;  i < 4;  i++)
-            phi = nl_phi((g.re*g.re + g.im*g.im)/(phi*phi), s->data_energy);
-        /*endfor*/
-        g.re /= phi;
-        g.im /= phi;
+        /* Undo the non-linear encoder. The received radius is r' = r.phi(r^2), so solve
+           for r by Newton's method. Simple iteration converges too slowly for the
+           large points that precoding can give. */
+        rr = sqrtf(g.re*g.re + g.im*g.im);
+        if (rr > 0.0f)
+        {
+            r = rr;
+            for (i = 0;  i < 10;  i++)
+            {
+                zeta = 0.3125f*r*r/s->data_energy;
+                phi = 1.0f + zeta/6.0f + zeta*zeta/120.0f;
+                /* d(r.phi)/dr = phi + 2.zeta.(1/6 + zeta/60) */
+                r -= (r*phi - rr)/(phi + 2.0f*zeta*(1.0f/6.0f + zeta/60.0f));
+            }
+            /*endfor*/
+            g.re *= r/rr;
+            g.im *= r/rr;
+        }
+        /*endif*/
     }
     /*endif*/
-    gx = slice_odd(g.re);
-    gy = slice_odd(g.im);
+    /* Keep wild points (e.g. when the signal is lost) inside the Q9.7 range */
+    if (fabsf(g.re) > 250.0f)
+        g.re = copysignf(250.0f, g.re);
+    /*endif*/
+    if (fabsf(g.im) > 250.0f)
+        g.im = copysignf(250.0f, g.im);
+    /*endif*/
+    /* With precoding, x(n) = y(n) - p(n), where y(n) is on the odd integer grid and p(n) is
+       filtered from the previous x (V.34/9.6.2). Slice y, and take the decision for x from
+       that. p(n) is worked out from our decided x exactly as the transmitter does it, in
+       Q9.7 with the same rounding, so with correct decisions it is exactly the transmitter's
+       p(n). Working it out in floating point, or from the received x, lets small errors
+       build up through the strong feedback of large precoder coefficients. */
+    sum = complex_seti32(0, 0);
+    for (i = 0;  i < 3;  i++)
+    {
+        sum.re += ((int32_t) s->data_xq[i].re*s->h[i].re - (int32_t) s->data_xq[i].im*s->h[i].im);
+        sum.im += ((int32_t) s->data_xq[i].re*s->h[i].im + (int32_t) s->data_xq[i].im*s->h[i].re);
+    }
+    /*endfor*/
+    pq.re = (abs(sum.re) + 0x01FFF) >> 14;
+    if (sum.re < 0)
+        pq.re = -pq.re;
+    /*endif*/
+    pq.im = (abs(sum.im) + 0x01FFF) >> 14;
+    if (sum.im < 0)
+        pq.im = -pq.im;
+    /*endif*/
+    pp = complex_setf(pq.re/128.0f, pq.im/128.0f);
+    gx = slice_odd(g.re + pp.re);
+    gy = slice_odd(g.im + pp.im);
+    s->data_xq[2] = s->data_xq[1];
+    s->data_xq[1] = s->data_xq[0];
+    s->data_xq[0].re = saturate16((int32_t) gx*128 - pq.re);
+    s->data_xq[0].im = saturate16((int32_t) gy*128 - pq.im);
+    gx = s->data_xq[0].re/128.0f;
+    gy = s->data_xq[0].im/128.0f;
     phi = (s->data_nl)  ?  nl_phi(gx*gx + gy*gy, s->data_energy)  :  1.0f;
     target = complex_setf(gx*phi/s->data_scale, gy*phi/s->data_scale);
     err = complex_subf(&target, z);
@@ -3086,13 +3183,6 @@ static void pri_data_symbol(v34_rx_state_t *s, const complexf_t *z)
     s->data_syms[2*s->data_sym_count + 1] = (int16_t) gy << 7;
 #else
     /* The Viterbi decoder takes the unsliced point, in Q9.7 */
-    /* Keep wild points (e.g. when the signal is lost) inside the Q9.7 range */
-    if (fabsf(g.re) > 200.0f)
-        g.re = copysignf(200.0f, g.re);
-    /*endif*/
-    if (fabsf(g.im) > 200.0f)
-        g.im = copysignf(200.0f, g.im);
-    /*endif*/
     s->data_syms[2*s->data_sym_count] = (int16_t) lrintf(g.re*128.0f);
     s->data_syms[2*s->data_sym_count + 1] = (int16_t) lrintf(g.im*128.0f);
 #endif
@@ -3869,7 +3959,7 @@ SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16])
 //       FP_Q9_7_TO_F(s->xy[i & 1][2].im),
 //       FP_Q9_7_TO_F(s->xy[i & 1][3].re),
 //       FP_Q9_7_TO_F(s->xy[i & 1][3].im));
-        viterbi_calculate_candidate_errors(s->viterbi.error[i & 1], s->xy[i & 1], &s->yt);
+        viterbi_calculate_candidate_errors(&s->viterbi, i & 1, s->xy[i & 1], &s->yt);
 #if defined(V34_BYPASS_VITERBI)
         y[i & 1].re = s->xt[0].re;
         y[i & 1].im = s->xt[0].im;
@@ -3895,7 +3985,7 @@ SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16])
             if (++s->vit_in_4d >= 4*s->parms.p)
                 s->vit_in_4d = 0;
             /*endif*/
-            viterbi_calculate_branch_errors(&s->viterbi, s->xy, invert);
+            viterbi_calculate_branch_errors(&s->viterbi, invert);
             viterbi_update_path_metrics(&s->viterbi);
 //printf("EEE %p %4d %4d %4d %4d %4d %4d %4d %4d (%d)\n",
 //       s,
@@ -4181,7 +4271,7 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.pri_stage = V34_PRI_RX_IDLE;
     s->rx.pri_phase = 0;
     s->rx.pri_events = 0;
-    s->rx.viterbi.conv_decode_table = v34_conv16_decode_table;
+    viterbi_init(&s->rx.viterbi, V34_TRELLIS_16);
 
     s->rx.v0_pattern = 0;
     s->rx.super_frame = 0;
