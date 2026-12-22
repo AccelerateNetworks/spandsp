@@ -510,6 +510,12 @@ int main(int argc, char *argv[])
     int i;
     int line_model_no;
     int bits_per_test;
+    int max_seconds;
+    int total_samples;
+    int force_at;
+    int force_code;
+    int force_high;
+    int force_trn16;
     int noise_level;
     int signal_level;
     int channel_codec;
@@ -532,12 +538,13 @@ int main(int argc, char *argv[])
     signal_level = -13;
     echo_level = -99.0f;
     bits_per_test = 50000;
+    max_seconds = 20;
     decode_test_file = NULL;
     log_audio = false;
     calling_party = true;
     test_4d = false;
     duplex = true;
-    while ((opt = getopt(argc, argv, "4a:b:B:c:d:D:e:ghlm:n:s:")) != -1)
+    while ((opt = getopt(argc, argv, "4a:b:B:c:d:D:e:ghlm:n:s:t:")) != -1)
     {
         switch (opt)
         {
@@ -617,6 +624,9 @@ int main(int argc, char *argv[])
         case 's':
             signal_level = atoi(optarg);
             break;
+        case 't':
+            max_seconds = atoi(optarg);
+            break;
         default:
             //usage();
             exit(2);
@@ -663,9 +673,38 @@ int main(int argc, char *argv[])
         v34_set_get_aux_bit(&v34_caller, v34_get_aux_bit, &v34_caller);
         v34_set_put_aux_bit(&v34_caller, v34_put_aux_bit, &v34_caller);
         span_log_set_level(&v34_caller.logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+        force_at = -1;
+        if (getenv("V34_FORCE_PRI"))
+        {
+            /* seconds,baud rate code,high carrier[,16 point TRN in phase 4] */
+            float secs;
+            int code;
+            int high;
+            int trn16;
+
+            trn16 = 0;
+            if (sscanf(getenv("V34_FORCE_PRI"), "%f,%d,%d,%d", &secs, &code, &high, &trn16) >= 3)
+            {
+                force_at = (int) (secs*SAMPLE_RATE);
+                force_code = code;
+                force_high = high;
+                force_trn16 = trn16;
+            }
+            /*endif*/
+        }
+        /*endif*/
+        total_samples = 0;
         for (;;)
         {
+            if (force_at >= 0  &&  total_samples >= force_at)
+            {
+                printf("Forcing primary channel reception at %.3fs\n", (float) total_samples/SAMPLE_RATE);
+                v34_rx_force_primary_channel(&v34_caller, force_code, force_high, force_trn16);
+                force_at = -1;
+            }
+            /*endif*/
             samples = sf_readf_short(inhandle, caller_amp, SAMPLES_PER_CHUNK);
+            total_samples += samples;
             if (samples <= 0)
                 break;
             /*endif*/
@@ -716,6 +755,10 @@ int main(int argc, char *argv[])
     }
     /*endif*/
 
+    memset(&v8_call_parms, 0, sizeof(v8_call_parms));
+    v8_call_parms.gateway_mode = false;
+    v8_call_parms.send_ci = true;
+    v8_call_parms.v92 = -1;
     v8_call_parms.modem_connect_tone = MODEM_CONNECT_TONES_NONE;
     if (duplex)
     {
@@ -759,6 +802,10 @@ int main(int argc, char *argv[])
     span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
     span_log_set_tag(logging, "caller  ");
 
+    memset(&v8_call_parms, 0, sizeof(v8_call_parms));
+    v8_call_parms.gateway_mode = false;
+    v8_call_parms.send_ci = false;
+    v8_call_parms.v92 = -1;
     v8_call_parms.modem_connect_tone = MODEM_CONNECT_TONES_ANSAM_PR;
     if (duplex)
     {
@@ -835,7 +882,7 @@ int main(int argc, char *argv[])
     /*endif*/
     caller_phase = 0;
     answerer_phase = 0;
-    for (;;)
+    for (total_samples = 0;  total_samples < max_seconds*SAMPLE_RATE;  total_samples += SAMPLES_PER_CHUNK)
     {
         samples = 0;
         if (caller_phase == 0)
@@ -854,7 +901,6 @@ int main(int argc, char *argv[])
         /*endif*/
         if (samples < SAMPLES_PER_CHUNK)
         {
-printf("Caller silence %d\n", SAMPLES_PER_CHUNK - samples);
             vec_zeroi16(&caller_amp[samples], SAMPLES_PER_CHUNK - samples);
             samples = SAMPLES_PER_CHUNK;
         }
@@ -882,7 +928,6 @@ printf("Caller silence %d\n", SAMPLES_PER_CHUNK - samples);
         /*endif*/
         if (samples < SAMPLES_PER_CHUNK)
         {
-printf("Answerer silence %d\n", SAMPLES_PER_CHUNK - samples);
             vec_zeroi16(&answerer_amp[samples], SAMPLES_PER_CHUNK - samples);
             samples = SAMPLES_PER_CHUNK;
         }
@@ -929,7 +974,7 @@ printf("Answerer silence %d\n", SAMPLES_PER_CHUNK - samples);
         }
         else
         {
-            if ((residue = v34_rx(&v34_answerer, caller_amp, samples)))
+            if ((residue = v34_rx(&v34_answerer, caller_model_amp, samples)))
             {
                 printf("Restarting on zero output\n");
                 v34_restart(&v34_answerer, test_baud_rate, test_bps, duplex);
@@ -957,7 +1002,7 @@ printf("Answerer silence %d\n", SAMPLES_PER_CHUNK - samples);
         }
         else
         {
-            if ((residue = v34_rx(&v34_caller, answerer_amp, samples)))
+            if ((residue = v34_rx(&v34_caller, answerer_model_amp, samples)))
             {
                 printf("Restarting on zero output\n");
                 v34_restart(&v34_caller, test_baud_rate, test_bps, duplex);
