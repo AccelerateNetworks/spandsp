@@ -141,20 +141,21 @@ enum v34_tx_stages_e
     /*! \brief Scrambled ones after E (until B1 and data mode exist) */
     V34_TX_STAGE_POST_E,
 
-    /*! \brief Half-duplex initial stages */
-    V34_TX_STAGE_HDX_INITIAL_A,
-    V34_TX_STAGE_HDX_FIRST_A,
-    V34_TX_STAGE_HDX_FIRST_NOT_A,
-    V34_TX_STAGE_HDX_FIRST_A_SILENCE,
-    V34_TX_STAGE_HDX_SECOND_A,
-    V34_TX_STAGE_HDX_SECOND_A_WAIT,
-
-    V34_TX_STAGE_HDX_FIRST_B,
-    V34_TX_STAGE_HDX_FIRST_B_INFO_SEEN,
-    V34_TX_STAGE_HDX_FIRST_NOT_B_WAIT,
-    V34_TX_STAGE_HDX_FIRST_NOT_B,
-    V34_TX_STAGE_HDX_POST_L2_B,
-    V34_TX_STAGE_HDX_POST_L2_SILENCE,
+    /*! \brief Half-duplex phase 2 stages (V.34/12.2) */
+    /*! \brief Tone after INFO0 */
+    V34_TX_STAGE_HDX_FIRST_TONE,
+    /*! \brief Source: the 40ms wait before reversing the tone */
+    V34_TX_STAGE_HDX_REVERSAL_DELAY,
+    /*! \brief The 10ms of tone after the reversal */
+    V34_TX_STAGE_HDX_REVERSED_TONE,
+    /*! \brief Recipient: silence while L1 and L2 are received */
+    V34_TX_STAGE_HDX_WAIT_L2,
+    /*! \brief Recipient: tone, waiting for the source's tone */
+    V34_TX_STAGE_HDX_SECOND_TONE,
+    /*! \brief Recipient: 25ms more tone before INFOh */
+    V34_TX_STAGE_HDX_SECOND_TONE_WAIT,
+    /*! \brief Source: tone after L2, until INFOh is received */
+    V34_TX_STAGE_HDX_POST_L2_TONE,
 
     /*! \brief Half-duplex control channel stages */
     /*! \brief Sh and !Sh are being transmitted */
@@ -205,7 +206,9 @@ enum
     /*! An E sequence has been received */
     V34_PRI_EVENT_E = 0x20,
     /*! The signal has dropped after being present */
-    V34_PRI_EVENT_SIGNAL_LOST = 0x40
+    V34_PRI_EVENT_SIGNAL_LOST = 0x40,
+    /*! \brief Half-duplex: TRN has been received for the length INFOh set */
+    V34_PRI_EVENT_TRN_DONE = 0x80
 };
 
 /*! Stages of the primary channel receiver during phases 3 and 4 */
@@ -351,9 +354,9 @@ typedef struct
     /*! \brief True if this is a full duplex modem. */
     bool duplex;
     /*! The current source end when in half-duplex mode */
-    bool half_duplex_source;
+    int half_duplex_source;
     /*! The current operating state when in half-duplex mode */
-    bool half_duplex_state;
+    int half_duplex_state;
     /*! \brief */
     int bit_rate;
     /*! \brief The callback function used to get the next bit to be transmitted. */
@@ -586,9 +589,9 @@ typedef struct
     /*! \brief True if this is a full duplex modem. */
     bool duplex;
     /*! The current source end when in half-duplex mode */
-    bool half_duplex_source;
+    int half_duplex_source;
     /*! The current operating state when in half-duplex mode */
-    bool half_duplex_state;
+    int half_duplex_state;
     /*! \brief */
     int bit_rate;
     /*! \brief The callback function used to put each bit received. */
@@ -867,6 +870,12 @@ typedef struct
     int pri_cand_ref[V34_PRI_CANDIDATES];
     uint8_t pri_cand_bits[V34_PRI_CANDIDATES][V34_PRI_CAND_BITS];
     int pri_cand_mp_len[V34_PRI_CANDIDATES];
+    /*! \brief Half-duplex phase 2: INFO0 has been received */
+    bool hdx_info0_seen;
+    /*! \brief Half-duplex phase 2: the far end's tone has been seen */
+    bool hdx_far_tone_seen;
+    /*! \brief Half-duplex: the length of TRN set by INFOh, in symbols */
+    int pri_hdx_trn_symbols;
     /*! \brief A descrambler fed differentially decoded bits during TRN */
     uint32_t pri_shadow_reg;
     /*! \brief True if the 16 point training constellation is being received */
@@ -893,9 +902,9 @@ struct v34_state_s
     /*! \brief True if this is a full duplex modem. */
     bool duplex;
     /*! The current source end when in half-duplex mode */
-    bool half_duplex_source;
+    int half_duplex_source;
     /*! The current operating state when in half-duplex mode */
-    bool half_duplex_state;
+    int half_duplex_state;
     /*! \brief The bit rate of the modem. */
     int bit_rate;
 

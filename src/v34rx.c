@@ -1140,11 +1140,105 @@ static int process_rx_mph(v34_rx_state_t *s, mph_t *mph, uint8_t buf[])
 }
 /*- End of function --------------------------------------------------------*/
 
+static void hdx_put_tone_bit(v34_rx_state_t *s, int bit)
+{
+    /* Half-duplex phase 2 (V.34/12.2), after INFO0 has been received. A steady tone
+       gives zero bits, and a phase reversal gives a one. */
+    if (++s->persistence1 < 10)
+        return;
+    /*endif*/
+    if (bit == 0)
+    {
+        if (!s->signal_present)
+        {
+            s->persistence2 = 0;
+            return;
+        }
+        /*endif*/
+        if (++s->persistence2 == 30)
+        {
+            /* 50ms of steady tone */
+            s->hdx_far_tone_seen = true;
+            if (s->half_duplex_source != V34_HALF_DUPLEX_SOURCE  &&  s->received_event == V34_EVENT_L2_SEEN)
+            {
+                /* V.34/12.2.1.2.6 and 12.2.2.1.6: the source's tone after L2 */
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - source's tone detected\n");
+                s->received_event = V34_EVENT_TONE_SEEN;
+            }
+            else if (s->half_duplex_source == V34_HALF_DUPLEX_SOURCE  &&  s->received_event == V34_EVENT_REVERSAL_1)
+            {
+                /* V.34/12.2.1.1.4 and 12.2.2.2.4: the recipient's tone after L1/L2, so
+                   stop sending L2. The next info message will be the recipient's INFOh. */
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone detected\n");
+                s->received_event = V34_EVENT_TONE_SEEN;
+                s->stage = V34_RX_STAGE_INFOH;
+                s->target_bits = 51 - (4 + 8 + 4);
+            }
+            /*endif*/
+        }
+        /*endif*/
+        return;
+    }
+    /*endif*/
+    if (!s->signal_present)
+        s->persistence2 = 0;
+    /*endif*/
+    if (s->persistence2 > 20)
+    {
+        /* A phase reversal after a period of steady tone */
+        if (s->half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+        {
+            if (s->received_event == V34_EVENT_INFO0_OK)
+            {
+                /* V.34/12.2.1.1.2 and 12.2.2.2.2: the recipient's tone reversal. The next
+                   info message will be the recipient's INFOh. */
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone reversal\n");
+                s->received_event = V34_EVENT_REVERSAL_1;
+                /* The recipient goes quiet, then sends its tone after L1/L2 */
+            }
+            /*endif*/
+        }
+        else
+        {
+            if (s->received_event != V34_EVENT_REVERSAL_1
+                &&
+                s->received_event != V34_EVENT_L2_SEEN
+                &&
+                s->received_event != V34_EVENT_TONE_SEEN)
+            {
+                /* V.34/12.2.1.2.4 and 12.2.2.1.4: the source's tone reversal. L1 and L2 follow. */
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - source's tone reversal\n");
+                s->received_event = V34_EVENT_REVERSAL_1;
+                s->tone_ab_hop_time = s->sample_time;
+                l1_l2_analysis_init(s);
+            }
+            /*endif*/
+        }
+        /*endif*/
+        s->persistence1 = 0;
+    }
+    /*endif*/
+    s->persistence2 = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
 static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
 {
     /* Put info0, info1, tone A or tone B bits */
     V34_DEBUG_PRINTF("Rx bit = %d\n", bit);
     s->bitstream = (s->bitstream << 1) | bit;
+    if (!s->duplex
+        &&
+        (s->stage == V34_RX_STAGE_TONE_A
+         ||
+         s->stage == V34_RX_STAGE_TONE_B
+         ||
+         (s->stage == V34_RX_STAGE_INFOH  &&  s->received_event == V34_EVENT_REVERSAL_1)))
+    {
+        hdx_put_tone_bit(s, bit);
+    }
+    else
+    {
     switch (s->stage)
     {
     case V34_RX_STAGE_TONE_A:
@@ -1251,6 +1345,9 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
         s->persistence2 = 0;
         break;
     }
+    /*endswitch*/
+    }
+    /*endif*/
     /* Search for INFO0, INFOh, INFO1a or INFO1c messages. */
     if (s->bit_count == 0)
     {
@@ -1295,10 +1392,13 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                     process_rx_info0(s, s->info_buf);
                     s->stage = (s->calling_party)  ?   V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
                     s->received_event = V34_EVENT_INFO0_OK;
+                    s->hdx_info0_seen = true;
                     break;
                 case V34_RX_STAGE_INFOH:
                     process_rx_infoh(s, &s->infoh, s->info_buf);
-                    s->received_event = V34_EVENT_INFO1_OK;
+                    s->received_event = V34_EVENT_INFOH_OK;
+                    /* TODO: the control channel (V.34/12.4) follows phase 3 */
+                    s->stage = V34_RX_STAGE_CC;
                     break;
                 case V34_RX_STAGE_INFO1C:
                     process_rx_info1c(s, &s->info1c, s->info_buf);
@@ -1973,7 +2073,18 @@ static int l1_l2_analysis(v34_rx_state_t *s, const int16_t amp[], int len)
                 span_log(s->logging, SPAN_LOG_FLOW, "L1/L2 analysis done\n");
                 s->received_event = V34_EVENT_L2_SEEN;
                 s->current_demodulator = V34_MODULATION_TONES;
-                s->stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_INFO1C;
+                if (s->duplex)
+                {
+                    s->stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_INFO1C;
+                }
+                else
+                {
+                    /* Look for the source's tone */
+                    s->stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
+                    s->persistence1 = 0;
+                    s->persistence2 = 0;
+                }
+                /*endif*/
             }
             /*endif*/
         }
@@ -3090,7 +3201,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
         if (++s->pri_count >= 16)
         {
             /* In phase 4 TRN, MP and E use the constellation size we asked for in our J */
-            s->pri_trn16 = (s->pri_phase == 4)  ?  s->pri_request_trn16  :  false;
+            s->pri_trn16 = (s->pri_phase == 4  ||  !s->duplex)  ?  s->pri_request_trn16  :  false;
             if (s->pri_phase == 3)
             {
                 pri_set_stage(s, V34_PRI_RX_PP);
@@ -3147,6 +3258,40 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
         nb = (s->pri_trn16)  ?  4  :  2;
         dq = (q - s->pri_last_quadrant) & 3;
         s->pri_last_quadrant = q;
+        if (!s->duplex)
+        {
+            /* V.34/12.3.2.3: in half-duplex mode TRN lasts for the time set in INFOh, and
+               the control channel follows. There is no J or MP to look for. */
+            ii = q | (pq << 2);
+            for (k = 0;  k < nb;  k++)
+            {
+                bit = pri_descramble(s, &s->scramble_reg, (ii >> k) & 1);
+                if (s->pri_count >= 12)
+                {
+                    s->pri_trn_bits++;
+                    s->pri_trn_errors += !bit;
+                }
+                /*endif*/
+            }
+            /*endfor*/
+            /* Stop a few symbols early, as the last ones are cut short when the source
+               modem stops sending */
+            if (++s->pri_count >= s->pri_hdx_trn_symbols - 4  &&  s->pri_count >= 64)
+            {
+                span_log(s->logging, SPAN_LOG_FLOW,
+                         "Rx - TRN received, %d symbols, %d/%d bit errors, MSE %.2fdB\n",
+                         s->pri_count,
+                         s->pri_trn_errors,
+                         s->pri_trn_bits,
+                         10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f));
+                s->pri_events |= V34_PRI_EVENT_TRN_DONE;
+                /* TODO: hand over to the control channel receiver (V.34/12.4) */
+                pri_set_stage(s, V34_PRI_RX_IDLE);
+            }
+            /*endif*/
+            break;
+        }
+        /*endif*/
         /* The end of TRN is followed by differentially encoded J (phase 3) or MP (phase 4),
            with the scrambler continuing. We cannot tell from one symbol where TRN ends, so
            each symbol starts candidates which assume the differential data starts there.
@@ -3757,6 +3902,8 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.total_baud_timing_correction = 0;
 
     s->rx.stage = V34_RX_STAGE_INFO0;
+    s->rx.hdx_info0_seen = false;
+    s->rx.hdx_far_tone_seen = false;
     /* The first info message is INFO0, in both half and full duplex modes (V.34/11.2 and 12.2) */
     s->rx.target_bits = 49 - (4 + 8 + 4);
 

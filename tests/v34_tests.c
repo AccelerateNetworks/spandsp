@@ -192,12 +192,14 @@ static void v8_handler(void *user_data, v8_parms_t *result)
         switch (result->jm_cm.call_function)
         {
         case V8_CALL_T30_TX:
+            /* The calling terminal will send, so it is the source modem (V.34/12) */
             v34_restart(s, test_baud_rate, test_bps, false);
-            v34_half_duplex_change_mode(s, V34_HALF_DUPLEX_SOURCE);
+            v34_half_duplex_change_mode(s, (s->calling_party)  ?  V34_HALF_DUPLEX_SOURCE  :  V34_HALF_DUPLEX_RECIPIENT);
             break;
         case V8_CALL_T30_RX:
+            /* The calling terminal will receive, so the answering one is the source modem */
             v34_restart(s, test_baud_rate, test_bps, false);
-            v34_half_duplex_change_mode(s, V34_HALF_DUPLEX_RECIPIENT);
+            v34_half_duplex_change_mode(s, (s->calling_party)  ?  V34_HALF_DUPLEX_RECIPIENT  :  V34_HALF_DUPLEX_SOURCE);
             break;
         case V8_CALL_V_SERIES:
             v34_restart(s, test_baud_rate, test_bps, true);
@@ -769,8 +771,8 @@ int main(int argc, char *argv[])
     }
     else
     {
-        //v8_call_parms.jm_cm.call_function = V8_CALL_T30_RX;
-        v8_call_parms.jm_cm.call_function = V8_CALL_T30_TX;
+        /* V34_HDX_CALLER_RECEIVES=1 makes the answering modem the half-duplex source */
+        v8_call_parms.jm_cm.call_function = (getenv("V34_HDX_CALLER_RECEIVES"))  ?  V8_CALL_T30_RX  :  V8_CALL_T30_TX;
         v8_call_parms.jm_cm.modulations = V8_MOD_V21
                                   | V8_MOD_V27TER
                                   | V8_MOD_V29
