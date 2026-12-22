@@ -444,10 +444,13 @@ static void v8_handler(void *user_data, v8_parms_t *result)
         }
         /*endif*/
         break;
-    case V8_STATUS_NON_V8_CALL:
     case V8_STATUS_FAX_CNG_TONE_RECEIVED:
+        /* A V.34 FAX machine sends CNG, and then CM once it hears ANSam (T.30 Annex F).
+           V.8 keeps listening for CM, and times out if this is a FAX machine without V.8. */
+        span_log(&s->logging, SPAN_LOG_FLOW, "CNG heard. Waiting for CM\n");
+        break;
+    case V8_STATUS_NON_V8_CALL:
     case V8_STATUS_FAILED:
-        /* A CNG tone, rather than CM, means a FAX machine without V.8 */
         v34_fallback(s);
         break;
     }

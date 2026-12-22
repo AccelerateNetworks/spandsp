@@ -1389,6 +1389,10 @@ int t30_build_dis_or_dtc(t30_state_t *s)
     if ((s->iaf & T30_IAF_MODE_T38))
         set_ctrl_bit(s->local_dis_dtc_frame, T30_DIS_BIT_T38);
     /*endif*/
+    /* Bit 6 says we can do V.8, which we only run for V.34 half-duplex */
+    if ((s->supported_modems & T30_SUPPORT_V34HDX))
+        set_ctrl_bit(s->local_dis_dtc_frame, 6);
+    /*endif*/
     /* No 3G mobile  */
     /* No V.8 */
     /* 256 octets preferred - don't bother making this optional, as everything uses 256 */
@@ -1749,8 +1753,11 @@ static int build_dcs(t30_state_t *s)
     }
     /*endif*/
 #endif
-    /* Set to required modem rate */
-    s->dcs_frame[4] |= fallback_sequence[s->current_fallback].dcs_code;
+    /* Set to required modem rate. With V.34 the modem chooses the rate, and bits 11 to 14
+       are set to 0 (T.30 Table 2, note 33). */
+    if (!s->v34_mode)
+        s->dcs_frame[4] |= fallback_sequence[s->current_fallback].dcs_code;
+    /*endif*/
 
     /* Select the compression to use. */
     use_bilevel = true;

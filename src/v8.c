@@ -976,18 +976,28 @@ static void handle_calling_modem_connect_tone(v8_state_t *s, int tone)
 
 static void handle_answering_modem_connect_tone(v8_state_t *s, int tone)
 {
+    if (tone == MODEM_CONNECT_TONES_FAX_CNG)
+    {
+        /* A V.8 capable FAX machine (e.g. V.34 FAX, T.30 Annex F) sends CNG until it hears
+           ANSam, and then sends CM. So report CNG, but keep listening for CM. If CM never
+           comes, the CM timeout ends V.8. */
+        if (s->result.modem_connect_tone != tone)
+        {
+            s->result.modem_connect_tone = tone;
+            span_log(&s->logging, SPAN_LOG_FLOW, "'%s' recognised\n", modem_connect_tone_to_str(tone));
+            s->result.status = V8_STATUS_FAX_CNG_TONE_RECEIVED;
+            report_event(s);
+        }
+        /*endif*/
+        return;
+    }
+    /*endif*/
     s->result.modem_connect_tone = tone;
     span_log(&s->logging, SPAN_LOG_FLOW, "'%s' recognised\n", modem_connect_tone_to_str(tone));
     if (tone == MODEM_CONNECT_TONES_CALLING_TONE)
     {
         s->state = V8_PARKED;
         s->result.status = V8_STATUS_CALLING_TONE_RECEIVED;
-        report_event(s);
-    }
-    else if (tone == MODEM_CONNECT_TONES_FAX_CNG)
-    {
-        s->state = V8_PARKED;
-        s->result.status = V8_STATUS_FAX_CNG_TONE_RECEIVED;
         report_event(s);
     }
     else
