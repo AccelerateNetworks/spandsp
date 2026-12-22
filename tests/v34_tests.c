@@ -166,30 +166,30 @@ static void v8_handler(void *user_data, v8_parms_t *result)
     /*endswitch*/
 
     printf("  Modem connect tone '%s' (%d)\n", modem_connect_tone_to_str(result->modem_connect_tone), result->modem_connect_tone);
-    printf("  Call function '%s' (%d)\n", v8_call_function_to_str(result->call_function), result->call_function);
-    printf("  Far end modulations 0x%X\n", result->modulations);
-    printf("  Protocol '%s' (%d)\n", v8_protocol_to_str(result->protocol), result->protocol);
-    printf("  PSTN access '%s' (%d)\n", v8_pstn_access_to_str(result->pstn_access), result->pstn_access);
-    printf("  PCM modem availability '%s' (%d)\n", v8_pcm_modem_availability_to_str(result->pcm_modem_availability), result->pcm_modem_availability);
-    if (result->t66 >= 0)
-        printf("  T.66 '%s' (%d)\n", v8_t66_to_str(result->t66), result->t66);
+    printf("  Call function '%s' (%d)\n", v8_call_function_to_str(result->jm_cm.call_function), result->jm_cm.call_function);
+    printf("  Far end modulations 0x%X\n", result->jm_cm.modulations);
+    printf("  Protocol '%s' (%d)\n", v8_protocol_to_str(result->jm_cm.protocols), result->jm_cm.protocols);
+    printf("  PSTN access '%s' (%d)\n", v8_pstn_access_to_str(result->jm_cm.pstn_access), result->jm_cm.pstn_access);
+    printf("  PCM modem availability '%s' (%d)\n", v8_pcm_modem_availability_to_str(result->jm_cm.pcm_modem_availability), result->jm_cm.pcm_modem_availability);
+    if (result->jm_cm.t66 >= 0)
+        printf("  T.66 '%s' (%d)\n", v8_t66_to_str(result->jm_cm.t66), result->jm_cm.t66);
     /*endif*/
-    if (result->nsf >= 0)
-        printf("  NSF %d\n", result->nsf);
+    if (result->jm_cm.nsf >= 0)
+        printf("  NSF %d\n", result->jm_cm.nsf);
     /*endif*/
 
     switch (result->status)
     {
     case V8_STATUS_V8_OFFERED:
         /* Edit the result information appropriately */
-        result->modulations &= (V8_MOD_V21
+        result->jm_cm.modulations &= (V8_MOD_V21
                               | V8_MOD_V27TER
                               | V8_MOD_V29
                               | V8_MOD_V17
                               | V8_MOD_V34HDX);
         break;
     case V8_STATUS_V8_CALL:
-        switch (result->call_function)
+        switch (result->jm_cm.call_function)
         {
         case V8_CALL_T30_TX:
             v34_restart(s, test_baud_rate, test_bps, false);
@@ -201,7 +201,7 @@ static void v8_handler(void *user_data, v8_parms_t *result)
             break;
         case V8_CALL_V_SERIES:
             v34_restart(s, test_baud_rate, test_bps, true);
-            if (result->protocol == V8_PROTOCOL_NONE)
+            if (result->jm_cm.protocols == V8_PROTOCOL_NONE)
             {
                 //negotiations_ok++;
             }
@@ -719,27 +719,27 @@ int main(int argc, char *argv[])
     v8_call_parms.modem_connect_tone = MODEM_CONNECT_TONES_NONE;
     if (duplex)
     {
-        v8_call_parms.call_function = V8_CALL_V_SERIES;
-        v8_call_parms.modulations = V8_MOD_V32
+        v8_call_parms.jm_cm.call_function = V8_CALL_V_SERIES;
+        v8_call_parms.jm_cm.modulations = V8_MOD_V32
                                   | V8_MOD_V34;
-        v8_call_parms.protocol = V8_PROTOCOL_LAPM_V42;
+        v8_call_parms.jm_cm.protocols = V8_PROTOCOL_LAPM_V42;
     }
     else
     {
-        //v8_call_parms.call_function = V8_CALL_T30_RX;
-        v8_call_parms.call_function = V8_CALL_T30_TX;
-        v8_call_parms.modulations = V8_MOD_V21
+        //v8_call_parms.jm_cm.call_function = V8_CALL_T30_RX;
+        v8_call_parms.jm_cm.call_function = V8_CALL_T30_TX;
+        v8_call_parms.jm_cm.modulations = V8_MOD_V21
                                   | V8_MOD_V27TER
                                   | V8_MOD_V29
                                   | V8_MOD_V17
                                   | V8_MOD_V34HDX;
-        v8_call_parms.protocol = V8_PROTOCOL_NONE;
+        v8_call_parms.jm_cm.protocols = V8_PROTOCOL_NONE;
     }
     /*endif*/
-    v8_call_parms.pcm_modem_availability = 0;
-    v8_call_parms.pstn_access = 0;
-    v8_call_parms.nsf = -1;
-    v8_call_parms.t66 = -1;
+    v8_call_parms.jm_cm.pcm_modem_availability = 0;
+    v8_call_parms.jm_cm.pstn_access = 0;
+    v8_call_parms.jm_cm.nsf = -1;
+    v8_call_parms.jm_cm.t66 = -1;
     v8_init(&v8_caller, true, &v8_call_parms, v8_handler, &v34_caller);
     logging = v8_get_logging_state(&v8_caller);
     span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
@@ -762,26 +762,26 @@ int main(int argc, char *argv[])
     v8_call_parms.modem_connect_tone = MODEM_CONNECT_TONES_ANSAM_PR;
     if (duplex)
     {
-        v8_call_parms.call_function = V8_CALL_V_SERIES;
-        v8_call_parms.modulations = V8_MOD_V32
+        v8_call_parms.jm_cm.call_function = V8_CALL_V_SERIES;
+        v8_call_parms.jm_cm.modulations = V8_MOD_V32
                                   | V8_MOD_V34;
-        v8_call_parms.protocol = V8_PROTOCOL_LAPM_V42;
+        v8_call_parms.jm_cm.protocols = V8_PROTOCOL_LAPM_V42;
     }
     else
     {
-        v8_call_parms.call_function = V8_CALL_T30_RX;
-        v8_call_parms.modulations = V8_MOD_V21
+        v8_call_parms.jm_cm.call_function = V8_CALL_T30_RX;
+        v8_call_parms.jm_cm.modulations = V8_MOD_V21
                                   | V8_MOD_V27TER
                                   | V8_MOD_V29
                                   | V8_MOD_V17
                                   | V8_MOD_V34HDX;
-        v8_call_parms.protocol = V8_PROTOCOL_NONE;
-        v8_call_parms.pcm_modem_availability = 0;
+        v8_call_parms.jm_cm.protocols = V8_PROTOCOL_NONE;
+        v8_call_parms.jm_cm.pcm_modem_availability = 0;
     }
     /*endif*/
-    v8_call_parms.pstn_access = 0;
-    v8_call_parms.nsf = -1;
-    v8_call_parms.t66 = -1;
+    v8_call_parms.jm_cm.pstn_access = 0;
+    v8_call_parms.jm_cm.nsf = -1;
+    v8_call_parms.jm_cm.t66 = -1;
     v8_init(&v8_answerer, false, &v8_call_parms, v8_handler, &v34_answerer);
     logging = v8_get_logging_state(&v8_answerer);
     span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);

@@ -54,8 +54,8 @@ typedef float v34_rx_shaper_t[V34_RX_PULSESHAPER_COEFF_SETS][V34_RX_FILTER_STEPS
 typedef float cc_rx_shaper_t[V34_RX_CC_PULSESHAPER_COEFF_SETS][V34_RX_FILTER_STEPS];
 #endif
 
-typedef const uint8_t conv_encode_table_t[64][16];
-typedef const uint8_t conv_decode_table_t[16][16];
+typedef const uint8_t conv_encode_table_t[16];
+typedef const uint8_t conv_decode_table_t[4];
 
 enum
 {
