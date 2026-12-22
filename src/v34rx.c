@@ -406,6 +406,10 @@ static void shell_unmap(v34_rx_state_t *s)
     n8 += n42;
 
     s->r0 = z8[w8] + n8;
+    /* A total ring number of exactly the limit can still give an r0 which is too big */
+    if (s->r0 >= (1U << s->parms.k))
+        s->r0 = 0;
+    /*endif*/
 }
 /*- End of function --------------------------------------------------------*/
 
