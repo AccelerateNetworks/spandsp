@@ -257,6 +257,61 @@ static void v34_decode_putbit(void *user_data, int bit)
 }
 /*- End of function --------------------------------------------------------*/
 
+/* A PRBS (1 + x^-18 + x^-23, the same polynomial as the V.34 scrambler, but this is a
+   separate generator) per direction. The checker is self synchronising: it predicts each
+   bit from the last 23 bits it received, so a bit error shows as 3 errors. Index 0 is the
+   caller's transmit direction, and 1 the answerer's. */
+typedef struct
+{
+    uint32_t tx_reg;
+    uint32_t rx_reg;
+    int rx_count;
+    int rx_bits;
+    int rx_errors;
+    int tx_bits;
+} prbs_state_t;
+
+static prbs_state_t prbs[2] =
+{
+    {.tx_reg = 0x12345},
+    {.tx_reg = 0x54321}
+};
+
+static int prbs_index(void *user_data)
+{
+    return (user_data == (void *) &v34_caller)  ?  0  :  1;
+}
+/*- End of function --------------------------------------------------------*/
+
+static int prbs_get_bit(prbs_state_t *p)
+{
+    int bit;
+
+    bit = ((p->tx_reg >> 17) ^ (p->tx_reg >> 22)) & 1;
+    p->tx_reg = (p->tx_reg << 1) | bit;
+    p->tx_bits++;
+    return bit;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void prbs_put_bit(prbs_state_t *p, int bit)
+{
+    int expected;
+
+    expected = ((p->rx_reg >> 17) ^ (p->rx_reg >> 22)) & 1;
+    p->rx_reg = (p->rx_reg << 1) | bit;
+    /* Allow 23 bits for the checker to synchronise */
+    if (++p->rx_count > 23)
+    {
+        p->rx_bits++;
+        if (bit != expected)
+            p->rx_errors++;
+        /*endif*/
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
 static int v34_get_aux_bit(void *user_data)
 {
     int bit;
@@ -276,26 +331,12 @@ static void v34_put_aux_bit(void *user_data, int bit)
 static int v34_get_bit(void *user_data)
 {
     int bit;
-    //static int tx_bits = 0;
-    static int xxx = 0;
 
-#if 1
-    //bit = rand() & 1;
-    bit = 1;
-#endif
+    bit = prbs_get_bit(&prbs[prbs_index(user_data)]);
     tx_buf[tx_ptr++] = bit;
-    if (tx_ptr > 1000)
+    if (tx_ptr >= 1000)
         tx_ptr = 0;
     /*endif*/
-    //printf("Tx bit %d\n", bit);
-#if 0
-    if (++tx_bits > 100000)
-    {
-        tx_bits = 0;
-        bit = 2;
-    }
-    /*endif*/
-#endif
     return bit;
 }
 /*- End of function --------------------------------------------------------*/
@@ -336,23 +377,9 @@ static void v34_put_bit(void *user_data, int bit)
     }
     /*endif*/
 
-    if (bit != tx_buf[rx_ptr])
-    {
-        printf("Rx bit %d - %d %d\n", rx_bits, bit, tx_buf[rx_ptr]);
-        rx_bad_bits++;
-    }
-    /*endif*/
-    rx_ptr++;
-    if (rx_ptr > 1000)
-        rx_ptr = 0;
-    /*endif*/
+    /* Bits received by the caller were sent by the answerer, and vice versa */
+    prbs_put_bit(&prbs[prbs_index(user_data) ^ 1], bit);
     rx_bits++;
-    if ((rx_bits % 100000) == 0)
-    {
-        printf("%d bits received, %d bad bits\r", rx_bits, rx_bad_bits);
-        fflush(stdout);
-    }
-    /*endif*/
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -483,16 +510,17 @@ static void v34_mapping_frame_tests(int test_baud_rate, int test_bps, bool duple
             v34_caller.rx.ibits[j] = v34_answerer.tx.ibits[j];
         /*endfor*/
 #endif
-#if 1
-        for (j = 0;  j < 8;  j++)
-        {
-            printf("Bits %d %d\n", bits[2*j], bits[2*j + 1]);
-        }
-        /*endfor*/
-#endif
         v34_put_mapping_frame(&v34_caller.rx, bits);
     }
     /*endfor*/
+    /* The answerer transmitted (prbs[1]), and the caller received */
+    printf("Mapping frame test %d baud, %dbps: %d bits sent, %d bits checked, %d errors\n",
+           test_baud_rate,
+           test_bps,
+           prbs[1].tx_bits,
+           prbs[1].rx_bits,
+           prbs[1].rx_errors);
+    exit((prbs[1].rx_bits > 1000  &&  prbs[1].rx_errors == 0)  ?  0  :  1);
 }
 /*- End of function --------------------------------------------------------*/
 #endif
@@ -702,6 +730,32 @@ int main(int argc, char *argv[])
             {
                 printf("Forcing primary channel reception at %.3fs\n", (float) total_samples/SAMPLE_RATE);
                 v34_rx_force_primary_channel(&v34_caller, force_code, force_high, force_trn16);
+                if (getenv("V34_DECODE_LOCAL_MP"))
+                {
+                    /* The MP the unrecorded modem sent, which sets how the recorded modem
+                       transmits data: c_to_a,a_to_c,expanded,nl,h0re,h0im,h1re,h1im,h2re,h2im */
+                    int v[10];
+
+                    memset(v, 0, sizeof(v));
+                    if (sscanf(getenv("V34_DECODE_LOCAL_MP"), "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9]) >= 4)
+                    {
+                        v34_caller.rx.local_mp.type = 1;
+                        v34_caller.rx.local_mp.bit_rate_c_to_a = v[0];
+                        v34_caller.rx.local_mp.bit_rate_a_to_c = v[1];
+                        v34_caller.rx.local_mp.expanded_shaping = v[2];
+                        v34_caller.rx.local_mp.use_non_linear_encoder = v[3];
+                        v34_caller.rx.local_mp.signalling_rate_mask = 0x3FFF;
+                        v34_caller.rx.local_mp.asymmetric_rates_allowed = true;
+                        for (i = 0;  i < 3;  i++)
+                        {
+                            v34_caller.rx.local_mp.precoder_coeffs[i].re = v[4 + 2*i];
+                            v34_caller.rx.local_mp.precoder_coeffs[i].im = v[5 + 2*i];
+                        }
+                        /*endfor*/
+                    }
+                    /*endif*/
+                }
+                /*endif*/
                 force_at = -1;
             }
             /*endif*/
@@ -1043,6 +1097,9 @@ int main(int argc, char *argv[])
         /*endif*/
     }
     /*endif*/
+    /* prbs[0] is sent by the caller and checked by the answerer, and prbs[1] the reverse */
+    printf("Data caller->answerer: %d bits sent, %d bits checked, %d errors\n", prbs[0].tx_bits, prbs[0].rx_bits, prbs[0].rx_errors);
+    printf("Data answerer->caller: %d bits sent, %d bits checked, %d errors\n", prbs[1].tx_bits, prbs[1].rx_bits, prbs[1].rx_errors);
     return 0;
 }
 /*- End of function --------------------------------------------------------*/
