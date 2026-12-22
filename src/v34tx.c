@@ -329,6 +329,14 @@ static void b1_baud_init(v34_state_t *s);
 static void mp_or_mph_baud_init(v34_state_t *s);
 static void e_baud_init(v34_state_t *s);
 static void cc_data_baud_init(v34_state_t *s);
+static void cc_turn_off_init(v34_state_t *s);
+static void pri_turn_off_init(v34_state_t *s);
+static void sh_baud_init_v(void *user_data);
+static complex_sig_t get_drain_baud(v34_state_t *s);
+
+/* Enough zero symbols to empty each pulse shaping filter */
+#define V34_TX_DRAIN_BAUDS          (V34_TX_FILTER_STEPS/2 + 1)
+#define V34_CC_TX_DRAIN_BAUDS       (V34_INFO_TX_FILTER_STEPS/2 + 1)
 static void prepare_mph(v34_state_t *s);
 
 /* Control channel startup routines */
@@ -2131,6 +2139,16 @@ static void second_a_baud_init(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+static complex_sig_t get_drain_baud(v34_state_t *s)
+{
+    /* Zeros, to empty the pulse shaping filter before silence */
+    if (--s->tx.drain_count <= 0)
+        s->tx.current_modulator = V34_MODULATION_SILENCE;
+    /*endif*/
+    return zero;
+}
+/*- End of function --------------------------------------------------------*/
+
 static complex_sig_t get_zero_baud(v34_state_t *s)
 {
     /* Used to finish off a block after we have switched to silence */
@@ -2309,7 +2327,7 @@ static complex_sig_t get_s_not_s_baud(v34_state_t *s)
         if (++s->tx.seq_count >= 16)
         {
             /* We never send MD, so INFO1 always says its length is zero */
-            if (s->tx.pri_phase == 3)
+            if (s->tx.pri_phase == 3  ||  s->tx.hdx_resync)
                 pp_baud_init(s);
             else
                 trn_baud_init(s);
@@ -2388,7 +2406,14 @@ static complex_sig_t get_pp_baud(v34_state_t *s)
     /*endif*/
     x = complex_sig_set(TRAINING_SCALE(TRAINING_AMP*cosf(ph)), TRAINING_SCALE(TRAINING_AMP*sinf(ph)));
     if (++s->tx.seq_count >= PP_SYMBOLS*PP_REPEATS)
-        trn_baud_init(s);
+    {
+        /* V.34/12.5.1: in a primary channel resynchronisation B1 follows PP */
+        if (s->tx.hdx_resync)
+            b1_baud_init(s);
+        else
+            trn_baud_init(s);
+        /*endif*/
+    }
     /*endif*/
     return x;
 }
@@ -2576,8 +2601,11 @@ static void prepare_mph(v34_state_t *s)
     int n;
 
     /* V.34/10.2.4.4, Tables 23 and 24 */
-    /* tx.bit_rate is a rate code, 2(N - 1) */
+    /* tx.bit_rate is a rate code, 2(N - 1). Do not offer more than this symbol rate allows. */
     n = (s->tx.bit_rate >> 1) + 1;
+    if (s->tx.parms.max_bit_rate_code > 0  &&  n > (s->tx.parms.max_bit_rate_code >> 1) + 1)
+        n = (s->tx.parms.max_bit_rate_code >> 1) + 1;
+    /*endif*/
     if (n < 1)
         n = 1;
     else if (n > 14)
@@ -2606,8 +2634,9 @@ static void prepare_mph(v34_state_t *s)
         s->tx.mph.expanded_shaping = s->tx.request_expanded;
     }
     /*endif*/
-    s->tx.mph.signalling_rate_mask = (1 << 14) - 1;
+    s->tx.mph.signalling_rate_mask = (1 << n) - 1;
     s->tx.mph.asymmetric_rates_allowed = false;
+    s->rx.local_mph = s->tx.mph;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2617,6 +2646,32 @@ static int highest_enabled_rate(int n, int mask)
         n--;
     /*endwhile*/
     return n;
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_mph_to_mp(const mph_t *mph, mp_t *mp)
+{
+    memset(mp, 0, sizeof(*mp));
+    mp->type = mph->type;
+    mp->bit_rate_a_to_c = mph->max_data_rate;
+    mp->bit_rate_c_to_a = mph->max_data_rate;
+    mp->trellis_size = mph->trellis_size;
+    mp->use_non_linear_encoder = mph->use_non_linear_encoder;
+    mp->expanded_shaping = mph->expanded_shaping;
+    mp->signalling_rate_mask = mph->signalling_rate_mask;
+    memcpy(mp->precoder_coeffs, mph->precoder_coeffs, sizeof(mp->precoder_coeffs));
+}
+/*- End of function --------------------------------------------------------*/
+
+/* V.34/12.4.1.3: the half-duplex primary channel rate, as N in N x 2400bps, is the highest
+   enabled rate no more than the rates in both modems' MPh sequences */
+int v34_choose_hdx_rate(const mph_t *local, const mph_t *remote)
+{
+    int n;
+
+    n = (local->max_data_rate < remote->max_data_rate)  ?  local->max_data_rate  :  remote->max_data_rate;
+    n = highest_enabled_rate(n, local->signalling_rate_mask & remote->signalling_rate_mask);
+    return (n < 1)  ?  1  :  n;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2667,6 +2722,18 @@ static complex_sig_t get_data_baud(v34_state_t *s)
 
     if (s->tx.data_sym_ptr >= 8)
     {
+        if (s->tx.stage == V34_TX_STAGE_HDX_PRI_TURN_OFF  &&  s->tx.turn_off_symbols <= 0)
+        {
+            /* V.34/12.6.1.1: 70ms of silence, then Sh and Sh-bar. Meanwhile, look for the
+               recipient's reply on the control channel. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel off\n");
+            s->tx.hdx_resync = false;
+            v34_rx_cc_resync(&s->rx);
+            s->tx.silence_next = sh_baud_init_v;
+            tx_silence_init(s, 70);
+            return zero;
+        }
+        /*endif*/
         if (s->tx.stage == V34_TX_STAGE_B1  &&  s->tx.b1_mapping_frames >= s->tx.parms.p)
         {
             /* B1 is one data frame. Now send the user's data. */
@@ -2695,6 +2762,7 @@ static complex_sig_t get_data_baud(v34_state_t *s)
     re *= s->tx.data_gain;
     im *= s->tx.data_gain;
     s->tx.data_sym_ptr++;
+    s->tx.turn_off_symbols--;
     x = complex_sig_set(TRAINING_SCALE(re), TRAINING_SCALE(im));
     return x;
 }
@@ -2704,10 +2772,24 @@ static void b1_baud_init(v34_state_t *s)
 {
     int tx_code;
     int rx_code;
+    mp_t far_mph;
+    const mp_t *far;
 
-    v34_choose_data_rates(&s->tx.mp, &s->rx.mp, s->tx.calling_party, &tx_code, &rx_code);
+    if (s->tx.duplex)
+    {
+        v34_choose_data_rates(&s->tx.mp, &s->rx.mp, s->tx.calling_party, &tx_code, &rx_code);
+        far = &s->rx.mp;
+    }
+    else
+    {
+        /* V.34/12.4.1.3: the recipient's MPh says how we must send */
+        tx_code = 2*v34_choose_hdx_rate(&s->tx.mph, &s->rx.mph) - 2;
+        v34_mph_to_mp(&s->rx.mph, &far_mph);
+        far = &far_mph;
+    }
+    /*endif*/
     /* The far end's MP says which constellation shaping our transmitter should use */
-    v34_set_working_parameters(&s->tx.parms, s->tx.baud_rate, tx_code, s->rx.mp.expanded_shaping);
+    v34_set_working_parameters(&s->tx.parms, s->tx.baud_rate, tx_code, far->expanded_shaping);
     if (s->tx.parms.b <= 0)
     {
         /* This should not happen, as the MPs only offer rates valid at this symbol rate */
@@ -2729,9 +2811,9 @@ static void b1_baud_init(v34_state_t *s)
              s->tx.parms.j,
              s->tx.parms.r,
              s->tx.data_gain,
-             s->rx.mp.trellis_size,
-             s->rx.mp.use_non_linear_encoder,
-             s->rx.mp.type);
+             far->trellis_size,
+             far->use_non_linear_encoder,
+             far->type);
     /* V.34/10.1.3.1: the scrambler, trellis encoder, differential encoder and precoder
        start from zero for B1 */
     s->tx.scramble_reg = 0;
@@ -2743,14 +2825,14 @@ static void b1_baud_init(v34_state_t *s)
     memset(s->tx.x, 0, sizeof(s->tx.x));
     /* The far end's MP says how we must precode and encode (V.34/11.4.1.x MP bits 29:32
        and the type 1 coefficients) */
-    if (s->rx.mp.type == 1)
-        memcpy(s->tx.precoder_coeffs, s->rx.mp.precoder_coeffs, sizeof(s->tx.precoder_coeffs));
+    if (far->type == 1)
+        memcpy(s->tx.precoder_coeffs, far->precoder_coeffs, sizeof(s->tx.precoder_coeffs));
     else
         memset(s->tx.precoder_coeffs, 0, sizeof(s->tx.precoder_coeffs));
     /*endif*/
-    s->tx.use_non_linear_encoder = s->rx.mp.use_non_linear_encoder;
+    s->tx.use_non_linear_encoder = far->use_non_linear_encoder;
     s->tx.data_energy = v34_data_constellation_power(&s->tx.parms);
-    switch (s->rx.mp.trellis_size)
+    switch (far->trellis_size)
     {
     case 1:
         s->tx.conv_encode_table = v34_conv32_encode_table;
@@ -2935,6 +3017,89 @@ void v34_tx_cc_pph_detected(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+void v34_tx_cc_sh_detected(v34_state_t *s)
+{
+    /* V.34/12.6.2.2: the recipient answers the source's Sh and Sh-bar with its own */
+    if (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  &&  s->tx.current_modulator == V34_MODULATION_SILENCE)
+    {
+        s->tx.silence_next = NULL;
+        s->tx.tone_duration = 0;
+        sh_baud_init(s);
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void sh_baud_init_v(void *user_data)
+{
+    sh_baud_init((v34_state_t *) user_data);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_primary_resync_init(void *user_data)
+{
+    v34_state_t *s;
+
+    /* V.34/12.5.1: after 70ms of silence, S for 128T, S-bar for 16T, PP, B1 and then data */
+    s = (v34_state_t *) user_data;
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel resynchronisation\n");
+    s->tx.hdx_resync = true;
+    s->tx.cc_data = false;
+    s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.current_getbaud = get_s_not_s_baud;
+    s->tx.stage = V34_TX_STAGE_FIRST_S;
+    s->tx.seq_count = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_cc_turn_off_baud(v34_state_t *s)
+{
+    int q;
+
+    /* V.34/12.6.3: 4T of scrambled ones */
+    q = diff_2bits(s, 1, 1);
+    if (++s->tx.seq_count >= 4)
+    {
+        s->tx.cc_data = false;
+        if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+        {
+            /* V.34/12.6.3.1 and 12.5.1 */
+            s->tx.silence_next = hdx_primary_resync_init;
+            tx_silence_init(s, 70);
+        }
+        else
+        {
+            /* V.34/12.6.3.2: the recipient goes quiet, and receives the primary channel */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - control channel off, silent\n");
+            s->tx.silence_next = NULL;
+            tx_silence_init(s, 3600000);
+        }
+        /*endif*/
+    }
+    /*endif*/
+    return quadrant_point(q);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void cc_turn_off_init(v34_state_t *s)
+{
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - control channel turn-off\n");
+    s->tx.seq_count = 0;
+    s->tx.stage = V34_TX_STAGE_HDX_CC_TURN_OFF;
+    s->tx.current_getbaud = get_cc_turn_off_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_turn_off_init(v34_state_t *s)
+{
+    /* V.34/12.5.3.1: 35ms of scrambled ones, then the control channel resynchronisation */
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel turn-off\n");
+    s->tx.current_get_bit = fake_get_bit;
+    s->tx.turn_off_symbols = 35*baud_rate_parameters[s->tx.baud_rate].baud_rate/1000;
+    s->tx.stage = V34_TX_STAGE_HDX_PRI_TURN_OFF;
+}
+/*- End of function --------------------------------------------------------*/
+
 static void e_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - e_baud_init()\n");
@@ -2998,7 +3163,7 @@ static void second_alt_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - second_alt_baud_init()\n");
     s->tx.tone_duration = 0;
-    s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.scramble_reg = 0;
     s->tx.diff = 0;
     s->tx.stage = V34_TX_STAGE_HDX_SECOND_ALT;
@@ -3017,16 +3182,16 @@ static complex_sig_t get_first_alt_baud(v34_state_t *s)
     bit = scramble(&s->tx, 0);
     bit = (scramble(&s->tx, 1) << 1) | bit;
     s->tx.diff = (s->tx.diff + bit) & 3;
-    if (++s->tx.tone_duration >= 16)
+    /* V.34/12.6.1.4 and 12.6.2.2: ALT lasts at least 16T, and E follows once the far
+       end's Sh and Sh-bar have been seen. */
+    if (++s->tx.tone_duration >= 16  &&  s->rx.cc_sh_seen)
     {
-        /* We have reached the absolute minimum allowed for the duration of ALT */
-        if (s->tx.tone_duration >= 120)
-        {
-            /* TODO: Should allow for early termination. */
-            /* Control channel training */
-            pph_baud_init(s);
-        }
-        /*endif*/
+        e_baud_init(s);
+    }
+    else if (s->tx.tone_duration == 3*600)
+    {
+        /* V.34/12.6.1.5 calls for a control channel retrain here, which we do not do */
+        span_log(&s->logging, SPAN_LOG_WARNING, "Tx - no Sh from the far end after 3s\n");
     }
     /*endif*/
     return training_constellation_4[s->tx.diff];
@@ -3037,7 +3202,7 @@ static void first_alt_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - first_alt_baud_init()\n");
     s->tx.tone_duration = 0;
-    s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.scramble_reg = 0;
     s->tx.diff = 0;
     s->tx.stage = V34_TX_STAGE_HDX_FIRST_ALT;
@@ -3069,11 +3234,11 @@ static complex_sig_t get_sh_baud(v34_state_t *s)
 
 static void sh_baud_init(v34_state_t *s)
 {
-    /* This is the beginning of half-duplex control channel startup */
+    /* V.34/12.6: the start of control channel resynchronisation */
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - sh_baud_init()\n");
     s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
     s->tx.tone_duration = 0;
-    s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.stage = V34_TX_STAGE_HDX_SH;
     s->tx.current_getbaud = get_sh_baud;
 }
@@ -3120,18 +3285,37 @@ static int tx_v34_modulation(v34_state_t *s, int16_t amp[], int max_len)
     int num;
     int den;
     int sample;
+    bool switched;
 
     /* The V.34 modulator. */
 V34_DEBUG_PRINTF("ZZZ baud rate %d\n", s->tx.baud_rate);
     num = s->tx.parms.samples_per_symbol_numerator;
     den = s->tx.parms.samples_per_symbol_denominator;
     shaper = v34_tx_shapers[s->tx.baud_rate];
-    for (sample = 0;  sample < max_len;  sample++)
+    /* If a stage ends with a change of modulator, finish the sample in hand, and leave
+       the rest of the buffer to the new modulator */
+    switched = false;
+    for (sample = 0;  sample < max_len  &&  !switched;  sample++)
     {
         if ((s->tx.baud_phase += den) >= num)
         {
             s->tx.baud_phase -= num;
             v = s->tx.current_getbaud(s);
+            switched = (s->tx.current_modulator != V34_MODULATION_V34);
+            if (switched  &&  s->tx.current_modulator == V34_MODULATION_SILENCE  &&  s->tx.current_getbaud != get_drain_baud)
+            {
+                /* Let the pulse shaping filter empty, so the last symbols go out whole,
+                   and take that time from the silence */
+                s->tx.current_modulator = V34_MODULATION_V34;
+                s->tx.drain_count = V34_TX_DRAIN_BAUDS;
+                s->tx.tone_duration -= V34_TX_DRAIN_BAUDS*SAMPLE_RATE/(baud_rate_parameters[s->tx.baud_rate].baud_rate);
+                if (s->tx.tone_duration < 0)
+                    s->tx.tone_duration = 0;
+                /*endif*/
+                s->tx.current_getbaud = get_drain_baud;
+                switched = false;
+            }
+            /*endif*/
             s->tx.rrc_filter_re[s->tx.rrc_filter_step] = v.re;
             s->tx.rrc_filter_im[s->tx.rrc_filter_step] = v.im;
 V34_DEBUG_PRINTF("V.34 baud %10.5f %10.5f - %10.5f\n", s->tx.rrc_filter_re[s->tx.rrc_filter_step], s->tx.rrc_filter_im[s->tx.rrc_filter_step], s->tx.gain);
@@ -3187,6 +3371,7 @@ static int tx_cc_modulation(v34_state_t *s, int16_t amp[], int max_len)
     float famp;
 #endif
     int sample;
+    bool switched;
 
     /* The V.22bis like split band modulator for configuration data and the
        half-duplex control channel. */
@@ -3195,12 +3380,30 @@ static int tx_cc_modulation(v34_state_t *s, int16_t amp[], int max_len)
     if (s->tx.rrc_filter_step >= V34_INFO_TX_FILTER_STEPS)
         s->tx.rrc_filter_step = 0;
     /*endif*/
-    for (sample = 0;  sample < max_len;  sample++)
+    /* If a stage ends with a change of modulator, finish the sample in hand, and leave
+       the rest of the buffer to the new modulator */
+    switched = false;
+    for (sample = 0;  sample < max_len  &&  !switched;  sample++)
     {
         if ((s->tx.baud_phase += 3) >= 40)
         {
             s->tx.baud_phase -= 40;
             v = s->tx.current_getbaud(s);
+            switched = (s->tx.current_modulator != V34_MODULATION_CC);
+            if (switched  &&  s->tx.current_modulator == V34_MODULATION_SILENCE  &&  s->tx.current_getbaud != get_drain_baud)
+            {
+                /* Let the pulse shaping filter empty, so the last symbols go out whole,
+                   and take that time from the silence */
+                s->tx.current_modulator = V34_MODULATION_CC;
+                s->tx.drain_count = V34_CC_TX_DRAIN_BAUDS;
+                s->tx.tone_duration -= V34_CC_TX_DRAIN_BAUDS*SAMPLE_RATE/(600);
+                if (s->tx.tone_duration < 0)
+                    s->tx.tone_duration = 0;
+                /*endif*/
+                s->tx.current_getbaud = get_drain_baud;
+                switched = false;
+            }
+            /*endif*/
             s->tx.rrc_filter_re[s->tx.rrc_filter_step] = v.re;
             s->tx.rrc_filter_im[s->tx.rrc_filter_step] = v.im;
 V34_DEBUG_PRINTF("CC baud %10.5f %10.5f - %10.5f\n",
@@ -3430,14 +3633,31 @@ SPAN_DECLARE(int) v34_half_duplex_change_mode(v34_state_t *s, int mode)
         s->half_duplex_source = mode;
         break;
     case V34_HALF_DUPLEX_CONTROL_CHANNEL:
+        /* The source, sending primary channel data, ends it (V.34/12.5.3.1). The recipient
+           goes back to the control channel by itself, when the primary channel signal ends. */
+        if (s->tx.duplex  ||  s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  ||  s->tx.stage != V34_TX_STAGE_DATA)
+            return -1;
+        /*endif*/
         s->rx.half_duplex_state =
         s->tx.half_duplex_state =
         s->half_duplex_state = mode;
+        pri_turn_off_init(s);
         break;
     case V34_HALF_DUPLEX_PRIMARY_CHANNEL:
+        /* Either modem, on the control channel, ends it (V.34/12.6.3). The source then
+           sends the primary channel, and the recipient receives it. */
+        if (s->tx.duplex  ||  s->tx.stage != V34_TX_STAGE_HDX_CC_DATA)
+            return -1;
+        /*endif*/
         s->rx.half_duplex_state =
         s->tx.half_duplex_state =
         s->half_duplex_state = mode;
+        cc_turn_off_init(s);
+        if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+            v34_rx_cc_off(&s->rx);
+        else
+            v34_rx_primary_resync_start(&s->rx);
+        /*endif*/
         break;
     case V34_HALF_DUPLEX_SILENCE:
         s->rx.half_duplex_state =

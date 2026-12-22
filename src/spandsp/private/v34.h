@@ -172,7 +172,11 @@ enum v34_tx_stages_e
     V34_TX_STAGE_HDX_MPH,
     /*! \brief E is being transmitted */
     V34_TX_STAGE_HDX_E,
-    V34_TX_STAGE_HDX_CC_DATA
+    V34_TX_STAGE_HDX_CC_DATA,
+    /*! \brief 4T of scrambled ones, to end the control channel (V.34/12.6.3) */
+    V34_TX_STAGE_HDX_CC_TURN_OFF,
+    /*! \brief 35ms of scrambled ones, to end the primary channel (V.34/12.5.3.1) */
+    V34_TX_STAGE_HDX_PRI_TURN_OFF
 };
 
 enum v34_events_e
@@ -366,6 +370,12 @@ typedef struct
     void (*silence_next)(void *s);
     /*! \brief True once the control channel data mode has started */
     bool cc_data;
+    /*! \brief True for a primary channel resynchronisation (V.34/12.5), where B1 follows PP */
+    bool hdx_resync;
+    /*! \brief Symbols of primary channel turn-off still to send */
+    int turn_off_symbols;
+    /*! \brief Zero symbols still to send to empty the pulse shaping filter before silence */
+    int drain_count;
     /*! \brief */
     int bit_rate;
     /*! \brief The callback function used to get the next bit to be transmitted. */
@@ -915,6 +925,28 @@ typedef struct
     mp_t mp;
     /*! \brief The last MPh received on the control channel */
     mph_t mph;
+    /*! \brief The MPh we sent, which the half-duplex data rate depends on */
+    mph_t local_mph;
+    /*! \brief What the control channel receiver is looking for (V34_CC_RX_xxx) */
+    int cc_mode;
+    /*! \brief For each half baud phase, the count of recent alternating symbols of Sh,
+               the last phase change, and the last equalizer output */
+    int cc_half_sh_count[2];
+    int cc_half_change[2];
+    complexf_t cc_half_last[2];
+    bool cc_sh_seen;
+    /*! \brief Symbols since the control channel signal was last present */
+    int cc_quiet_count;
+    /*! \brief True for a primary channel resynchronisation (V.34/12.5), where B1 follows PP */
+    bool pri_resync;
+    /*! \brief The PP alignment training found, and the symbol count where PP ends */
+    int pri_pp_align;
+    int pri_pp_end;
+    /*! \brief The received level during half-duplex data, for spotting its end */
+    int32_t pri_data_power_ref;
+    /*! \brief The run of ones in half-duplex data, and whether the turn-off has been seen */
+    int pri_ones_count;
+    bool pri_ones_squelch;
     /*! \brief True once PPh has been seen on the control channel */
     bool cc_pph_seen;
     /*! \brief Recent control channel phase changes, in quarter turns, for spotting PPh */

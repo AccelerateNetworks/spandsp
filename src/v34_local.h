@@ -41,6 +41,21 @@ void log_mph(logging_state_t *log, bool tx, const mph_t *mph);
 void v34_rx_primary_channel_start(v34_rx_state_t *s, int baud_rate, int high_carrier);
 void v34_rx_cc_start(v34_rx_state_t *s);
 void v34_tx_cc_pph_detected(v34_state_t *s);
+void v34_tx_cc_sh_detected(v34_state_t *s);
+void v34_rx_cc_resync(v34_rx_state_t *s);
+void v34_rx_cc_off(v34_rx_state_t *s);
+void v34_rx_primary_resync_start(v34_rx_state_t *s);
+void v34_mph_to_mp(const mph_t *mph, mp_t *mp);
+int v34_choose_hdx_rate(const mph_t *local, const mph_t *remote);
+
+/* What the control channel receiver is looking for */
+enum
+{
+    V34_CC_RX_OFF = 0,
+    V34_CC_RX_WAIT_PPH,
+    V34_CC_RX_WAIT_SH,
+    V34_CC_RX_RUN
+};
 int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier);
 void v34_set_working_parameters(v34_parameters_t *s, int baud_rate, int bit_rate, int expanded);
 SPAN_DECLARE(int) v34_get_mapping_frame(v34_tx_state_t *s, int16_t bits[16]);
