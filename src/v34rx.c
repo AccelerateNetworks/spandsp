@@ -2228,6 +2228,52 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
     ang2 = arctan2(s->last_sample.re, s->last_sample.im);
     ang3 = ang1 - ang2 + DDS_PHASE(45.0f);
     data_bits = ang3 >> 30;
+    s->last_sample = *sample;
+    s->cc_symbols++;
+
+    if (!s->duplex  &&  !s->cc_pph_seen)
+    {
+        /* V.34/10.2.4.5: PPh is an 8 symbol sequence, sent 4 times. Its phase changes, in
+           clockwise quarter turns (as data_bits counts them), repeat as 0, 3, 1, 0, 2, 1, 3, 2.
+           Look for 2 whole periods of that, at any alignment. */
+        static const uint8_t pph_changes[8] = {0, 3, 1, 0, 2, 1, 3, 2};
+        int j;
+        int k;
+
+        memmove(&s->cc_hist[0], &s->cc_hist[1], 15);
+        s->cc_hist[15] = data_bits;
+        if (s->cc_symbols >= 16)
+        {
+            for (k = 0;  k < 8;  k++)
+            {
+                for (j = 0;  j < 16;  j++)
+                {
+                    if (s->cc_hist[j] != pph_changes[(j + k) & 7])
+                        break;
+                    /*endif*/
+                }
+                /*endfor*/
+                if (j == 16)
+                    break;
+                /*endif*/
+            }
+            /*endfor*/
+            if (k < 8)
+            {
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - PPh detected\n");
+                s->cc_pph_seen = true;
+                s->mp_seen = 0;
+                s->mp_count = -1;
+                s->bitstream = 0;
+                t = span_container_of(s, v34_state_t, rx);
+                v34_tx_cc_pph_detected(t);
+            }
+            /*endif*/
+        }
+        /*endif*/
+        return;
+    }
+    /*endif*/
 
     /* Descramble the data bits. */
     for (i = 0;  i < 2;  i++)
@@ -2258,6 +2304,7 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
             }
             else
             {
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - E detected, control channel data follows\n");
                 s->mp_seen = 2;
             }
             /*endif*/
@@ -2330,6 +2377,7 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
                         else
                         {
                             process_rx_mph(s, &mph, s->info_buf);
+                            s->mph = mph;
                             t = span_container_of(s, v34_state_t, rx);
                             if (mph.type == 1)
                             {
@@ -2370,8 +2418,42 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
         /*endif*/
     }
     /*endfor*/
+}
+/*- End of function --------------------------------------------------------*/
 
-    s->last_sample = *sample;
+void v34_rx_cc_start(v34_rx_state_t *s)
+{
+    int i;
+
+    /* Start the control channel receiver (V.34/10.2.4), at 600 baud on the far end's
+       control channel carrier */
+    span_log(s->logging, SPAN_LOG_FLOW, "Rx - control channel receiver started\n");
+    s->current_demodulator = V34_MODULATION_CC;
+    s->carrier_phase = 0;
+    s->agc_scaling = 0.0017f/V34_RX_PULSESHAPER_GAIN;
+    for (i = 0;  i < V34_RX_FILTER_STEPS;  i++)
+        s->rrc_filter[i] = 0;
+    /*endfor*/
+    s->rrc_filter_step = 0;
+    s->eq_put_step = RX_PULSESHAPER_2400_COEFF_SETS*40/(3*2) - 1;
+    s->baud_half = 0;
+    for (i = 0;  i < 2;  i++)
+    {
+        s->cc_ted.symbol_sync_low[i] = 0;
+        s->cc_ted.symbol_sync_high[i] = 0;
+        s->cc_ted.symbol_sync_dc_filter[i] = 0;
+    }
+    /*endfor*/
+    s->cc_ted.baud_phase = 0;
+    s->last_sample = complex_setf(1.0f, 0.0f);
+    s->cc_pph_seen = false;
+    s->cc_symbols = 0;
+    memset(s->cc_hist, 0xFF, sizeof(s->cc_hist));
+    s->mp_seen = -1;
+    s->mp_count = -1;
+    s->bitstream = 0;
+    s->bit_count = 0;
+    s->scramble_reg = 0;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2497,9 +2579,9 @@ V34_DEBUG_PRINTF("XYX0 %d\n", len);
         }
         /*endif*/
 #if defined(SPANDSP_USE_FIXED_POINT)
-        dds_advance(&s->carrier_phase, s->v34_carrier_phase_rate);
+        dds_advance(&s->carrier_phase, s->cc_carrier_phase_rate);
 #else
-        dds_advancef(&s->carrier_phase, s->v34_carrier_phase_rate);
+        dds_advancef(&s->carrier_phase, s->cc_carrier_phase_rate);
 #endif
     }
     /*endfor*/
@@ -3594,8 +3676,9 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                          10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f),
                          10.0f*log10f(s->pri_mse_recent + 1.0e-10f));
                 s->pri_events |= V34_PRI_EVENT_TRN_DONE;
-                /* TODO: hand over to the control channel receiver (V.34/12.4) */
                 pri_set_stage(s, V34_PRI_RX_IDLE);
+                /* V.34/12.3.2.3 and 12.4.2.1: look for the source's PPh on the control channel */
+                v34_rx_cc_start(s);
             }
             /*endif*/
             break;

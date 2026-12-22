@@ -171,7 +171,8 @@ enum v34_tx_stages_e
     /*! \brief MPh is being transmitted */
     V34_TX_STAGE_HDX_MPH,
     /*! \brief E is being transmitted */
-    V34_TX_STAGE_HDX_E
+    V34_TX_STAGE_HDX_E,
+    V34_TX_STAGE_HDX_CC_DATA
 };
 
 enum v34_events_e
@@ -361,6 +362,10 @@ typedef struct
     int half_duplex_source;
     /*! The current operating state when in half-duplex mode */
     int half_duplex_state;
+    /*! \brief What to start when the current silence ends (NULL for nothing) */
+    void (*silence_next)(void *s);
+    /*! \brief True once the control channel data mode has started */
+    bool cc_data;
     /*! \brief */
     int bit_rate;
     /*! \brief The callback function used to get the next bit to be transmitted. */
@@ -908,6 +913,14 @@ typedef struct
     int pri_mp_len;
     /*! \brief The last MP received */
     mp_t mp;
+    /*! \brief The last MPh received on the control channel */
+    mph_t mph;
+    /*! \brief True once PPh has been seen on the control channel */
+    bool cc_pph_seen;
+    /*! \brief Recent control channel phase changes, in quarter turns, for spotting PPh */
+    uint8_t cc_hist[16];
+    /*! \brief The number of control channel symbols received */
+    int cc_symbols;
     /*! \brief The high carrier selections from our INFO1c, indexed by symbol rate */
     bool pri_high_carrier_table[6];
     /*! \brief Least squares equalizer training accumulators, used during PP */

@@ -39,6 +39,8 @@ void log_mp(logging_state_t *log, bool tx, const mp_t *mp);
 void log_mph(logging_state_t *log, bool tx, const mph_t *mph);
 
 void v34_rx_primary_channel_start(v34_rx_state_t *s, int baud_rate, int high_carrier);
+void v34_rx_cc_start(v34_rx_state_t *s);
+void v34_tx_cc_pph_detected(v34_state_t *s);
 int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier);
 void v34_set_working_parameters(v34_parameters_t *s, int baud_rate, int bit_rate, int expanded);
 SPAN_DECLARE(int) v34_get_mapping_frame(v34_tx_state_t *s, int16_t bits[16]);

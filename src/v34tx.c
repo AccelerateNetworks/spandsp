@@ -328,6 +328,8 @@ static void trn_baud_init(v34_state_t *s);
 static void b1_baud_init(v34_state_t *s);
 static void mp_or_mph_baud_init(v34_state_t *s);
 static void e_baud_init(v34_state_t *s);
+static void cc_data_baud_init(v34_state_t *s);
+static void prepare_mph(v34_state_t *s);
 
 /* Control channel startup routines */
 static void pph_baud_init(v34_state_t *s);
@@ -2438,10 +2440,12 @@ static complex_sig_t get_trn_baud(v34_state_t *s)
             /* In half-duplex mode the length of the training comes from the INFOh message, in 35ms increments */
             if (++s->tx.seq_count >= s->rx.infoh.length_of_trn*35*baud_rate_parameters[s->rx.infoh.baud_rate].baud_rate/1000)
             {
-                /* V.34/12.3.1.3: the control channel follows. TODO: start it (V.34/12.4) */
+                /* V.34/12.3.1.3 and 12.4.1.1: the control channel follows, after 70ms of silence */
                 span_log(&s->logging, SPAN_LOG_FLOW, "Tx - TRN sent (%d symbols)\n", s->tx.seq_count);
                 s->tx.current_getbaud = get_zero_baud;
-                tx_silence_init(s, 30000);
+                v34_rx_cc_start(&s->rx);
+                s->tx.silence_next = (void (*)(void *)) pph_baud_init;
+                tx_silence_init(s, 70);
             }
             /*endif*/
         }
@@ -2555,7 +2559,6 @@ static void prepare_mp(v34_state_t *s)
     s->tx.mp.bit_rate_c_to_a = n;
     s->tx.mp.bit_rate_a_to_c = n;
     s->tx.mp.aux_channel_supported = 0;
-    /* Our receiver only has a 16 state Viterbi decoder */
     s->tx.mp.trellis_size = s->tx.request_trellis;
     s->tx.mp.use_non_linear_encoder = s->tx.request_nl;
     s->tx.mp.expanded_shaping = s->tx.request_expanded;
@@ -2565,6 +2568,46 @@ static void prepare_mp(v34_state_t *s)
     s->tx.mp_dashed_sent = false;
     /* The receiver needs this too, to choose the data rates */
     s->rx.local_mp = s->tx.mp;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void prepare_mph(v34_state_t *s)
+{
+    int n;
+
+    /* V.34/10.2.4.4, Tables 23 and 24 */
+    /* tx.bit_rate is a rate code, 2(N - 1) */
+    n = (s->tx.bit_rate >> 1) + 1;
+    if (n < 1)
+        n = 1;
+    else if (n > 14)
+        n = 14;
+    /*endif*/
+    s->tx.mph.type = (s->tx.request_precoder[0].re  ||  s->tx.request_precoder[0].im
+                      ||
+                      s->tx.request_precoder[1].re  ||  s->tx.request_precoder[1].im
+                      ||
+                      s->tx.request_precoder[2].re  ||  s->tx.request_precoder[2].im)  ?  1  :  0;
+    memcpy(s->tx.mph.precoder_coeffs, s->tx.request_precoder, sizeof(s->tx.mph.precoder_coeffs));
+    s->tx.mph.max_data_rate = n;
+    /* Only 1200 bit/s is supported for the control channel */
+    s->tx.mph.control_channel_2400 = 0;
+    /* Note 2 of Table 23: the source does not use these */
+    if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+    {
+        s->tx.mph.trellis_size = 0;
+        s->tx.mph.use_non_linear_encoder = false;
+        s->tx.mph.expanded_shaping = false;
+    }
+    else
+    {
+        s->tx.mph.trellis_size = s->tx.request_trellis;
+        s->tx.mph.use_non_linear_encoder = s->tx.request_nl;
+        s->tx.mph.expanded_shaping = s->tx.request_expanded;
+    }
+    /*endif*/
+    s->tx.mph.signalling_rate_mask = (1 << 14) - 1;
+    s->tx.mph.asymmetric_rates_allowed = false;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2770,6 +2813,15 @@ static complex_sig_t get_mp_or_mph_baud(v34_state_t *s)
     {
         /* A complete MP or MP' has been sent */
         s->tx.test_mp_count++;
+        if (!s->tx.duplex  &&  s->rx.mp_seen >= 1)
+        {
+            /* V.34/12.4.1.3 and 12.4.2.4: once an MPh has been received, finish the
+               current one and send E */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - MPh sent %d times, E follows\n", s->tx.test_mp_count);
+            e_baud_init(s);
+            return quadrant_point(q);
+        }
+        /*endif*/
         if (s->tx.duplex)
         {
             if (s->tx.mp.mp_acknowledged)
@@ -2814,8 +2866,10 @@ static void mp_or_mph_baud_init(v34_state_t *s)
     }
     else
     {
+        prepare_mph(s);
         s->tx.txbits = mph_sequence_tx(&s->tx, &s->tx.mph);
         s->tx.stage = V34_TX_STAGE_HDX_MPH;
+        s->tx.current_modulator = V34_MODULATION_CC;
     }
     /*endif*/
     s->tx.txptr = 0;
@@ -2831,10 +2885,53 @@ static complex_sig_t get_e_baud(v34_state_t *s)
     q = diff_2bits(s, 1, 1);
     if (++s->tx.seq_count >= 10)
     {
-        /* TODO: In duplex mode CC follows, in half-duplex mode B1 follows. */
+        /* V.34/12.4.1.4 and 12.4.2.5: control channel user data follows E */
+        cc_data_baud_init(s);
     }
     /*endif*/
     return quadrant_point(q);
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_cc_data_baud(v34_state_t *s)
+{
+    int b1;
+    int b2;
+
+    /* V.34/10.2.4: control channel data at 1200 bit/s, scrambled and differentially
+       encoded, 2 bits a symbol */
+    b1 = s->tx.get_bit(s->tx.get_bit_user_data);
+    if (b1 == SIG_STATUS_END_OF_DATA)
+        b1 = 1;
+    /*endif*/
+    b2 = s->tx.get_bit(s->tx.get_bit_user_data);
+    if (b2 == SIG_STATUS_END_OF_DATA)
+        b2 = 1;
+    /*endif*/
+    return quadrant_point(diff_2bits(s, b1 & 1, b2 & 1));
+}
+/*- End of function --------------------------------------------------------*/
+
+static void cc_data_baud_init(v34_state_t *s)
+{
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - control channel data\n");
+    s->tx.cc_data = true;
+    s->tx.stage = V34_TX_STAGE_HDX_CC_DATA;
+    s->tx.current_modulator = V34_MODULATION_CC;
+    s->tx.current_getbaud = get_cc_data_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_cc_pph_detected(v34_state_t *s)
+{
+    /* V.34/12.4.2.1: the recipient answers the source's PPh with its own PPh */
+    if (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  &&  s->tx.current_modulator == V34_MODULATION_SILENCE)
+    {
+        s->tx.silence_next = NULL;
+        s->tx.tone_duration = 0;
+        pph_baud_init(s);
+    }
+    /*endif*/
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2883,24 +2980,12 @@ static complex_sig_t get_second_alt_baud(v34_state_t *s)
     bit = scramble(&s->tx, 0);
     bit = (scramble(&s->tx, 1) << 1) | bit;
     s->tx.diff = (s->tx.diff + bit) & 3;
+    /* V.34/12.4.1.1 and 12.4.2.3: ALT lasts at least 16T. MPh follows once the far end's
+       PPh has been seen, and the recipient must start MPh within 120T. */
     if (++s->tx.tone_duration >= 16)
     {
-        /* We have reached the absolute minimum allowed for the duration of ALT */
-        if (s->tx.tone_duration >= 120)
-        {
-            /* TODO: Should allow for early termination. */
-            if (1)
-            {
-                /* Control channel training */
-                mp_or_mph_baud_init(s);
-            }
-            else
-            {
-                /* Control channel resynchronisation */
-                e_baud_init(s);
-            }
-            /*endif*/
-        }
+        if (s->rx.cc_pph_seen  ||  (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  &&  s->tx.tone_duration >= 120))
+            mp_or_mph_baud_init(s);
         /*endif*/
     }
     /*endif*/
@@ -3172,6 +3257,14 @@ static int tx_silence(v34_state_t *s, int16_t amp[], int max_len)
         {
             s->tx.training_stage = 0x101;
             transmission_preamble_init(s);
+        }
+        else if (s->tx.silence_next)
+        {
+            void (*next)(void *s);
+
+            next = s->tx.silence_next;
+            s->tx.silence_next = NULL;
+            next(s);
         }
         /*endif*/
     }
