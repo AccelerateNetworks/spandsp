@@ -2680,6 +2680,7 @@ static void pri_track_carrier(v34_rx_state_t *s, const complexf_t *z, const comp
 static void pri_set_stage(v34_rx_state_t *s, int stage)
 {
     s->pri_cand_n = 0;
+    s->pri_shadow_reg = 0;
     span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel phase %d: %s -> %s\n", s->pri_phase, pri_stage_to_str(s->pri_stage), pri_stage_to_str(stage));
     s->pri_stage = stage;
     s->pri_count = 0;
@@ -3151,7 +3152,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
            each symbol starts candidates which assume the differential data starts there.
            A candidate survives while its descrambled bits match the expected start of J
            (Table 18/V.34) or the frame sync of MP (17 ones and a zero start bit). */
-        if (s->pri_count >= PRI_TRN_MIN_SYMBOLS  &&  s->pri_cand_n <= V34_PRI_CANDIDATES - 4)
+        if (s->pri_count >= PRI_TRN_MIN_SYMBOLS  &&  s->pri_cand_n <= V34_PRI_CANDIDATES - 5)
         {
             /* Real modems do not all agree on the reference for differentially encoding
                the first symbol after TRN (V.34/10.1.3.3 says it is the final TRN symbol),
@@ -3167,8 +3168,28 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                 s->pri_cand_mp_len[i] = 0;
             }
             /*endfor*/
+            /* The candidates above can only catch the first J or MP after TRN, because once
+               TRN has ended the TRN descrambler is fed the wrong bits. A shadow descrambler,
+               fed differentially decoded bits all through TRN, is in sync by 23 bits after
+               TRN ends, so a candidate started from it can catch a later J or MP if the
+               first one was damaged. */
+            if (s->pri_cand_n < V34_PRI_CANDIDATES)
+            {
+                i = s->pri_cand_n++;
+                s->pri_cand_reg[i] = s->pri_shadow_reg;
+                s->pri_cand_count[i] = 0;
+                s->pri_cand_mask[i] = (s->pri_phase == 3)  ?  0x3  :  0x4;
+                s->pri_cand_errors[i] = s->pri_trn_errors;
+                s->pri_cand_ref[i] = 0;
+                s->pri_cand_mp_len[i] = 0;
+            }
+            /*endif*/
         }
         /*endif*/
+        ii = dq | (pq << 2);
+        for (k = 0;  k < nb;  k++)
+            pri_descramble(s, &s->pri_shadow_reg, (ii >> k) & 1);
+        /*endfor*/
         for (i = 0;  i < s->pri_cand_n;  )
         {
             ii = (s->pri_cand_count[i] == 0)  ?  ((dq - s->pri_cand_ref[i]) & 3)  :  dq;
@@ -3736,8 +3757,8 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.total_baud_timing_correction = 0;
 
     s->rx.stage = V34_RX_STAGE_INFO0;
-    /* The next info message will be INFO0 or INFOH, depending whether we are in half or full duplex mode. */
-    s->rx.target_bits = (s->rx.duplex)  ?  (49 - (4 + 8 + 4))  :  (51 - (4 + 8 + 4));
+    /* The first info message is INFO0, in both half and full duplex modes (V.34/11.2 and 12.2) */
+    s->rx.target_bits = 49 - (4 + 8 + 4);
 
     s->rx.mp_count = -1;
     s->rx.mp_len = 0;

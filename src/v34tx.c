@@ -2545,10 +2545,17 @@ static complex_sig_t get_mp_or_mph_baud(v34_state_t *s)
     /*endswitch*/
     b1 = get_data_bit(&s->tx);
     b2 = get_data_bit(&s->tx);
+#if defined(V34_TEST_HOOKS)
+    /* Damage the first MP after TRN, to test the receiver's recovery */
+    if (getenv("V34_TEST_CORRUPT_FIRST_MP")  &&  s->tx.test_mp_count == 0  &&  s->tx.txptr == 40)
+        b1 ^= 1;
+    /*endif*/
+#endif
     q = diff_2bits(s, b1, b2);
     if (s->tx.txptr >= s->tx.txbits)
     {
         /* A complete MP or MP' has been sent */
+        s->tx.test_mp_count++;
         if (s->tx.duplex)
         {
             if (s->tx.mp.mp_acknowledged)
@@ -2584,6 +2591,7 @@ static void mp_or_mph_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - mp_baud_init()\n");
     s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.test_mp_count = 0;
     if (s->tx.duplex)
     {
         prepare_mp(s);

@@ -502,6 +502,8 @@ typedef struct
     int pri_phase;
     /*! \brief A general purpose symbol or bit counter for the current primary channel sequence */
     int seq_count;
+    /*! \brief The number of complete MP sequences sent since TRN */
+    int test_mp_count;
     /*! \brief True once an MP' has been sent completely */
     bool mp_dashed_sent;
 } v34_tx_state_t;
@@ -865,6 +867,8 @@ typedef struct
     int pri_cand_ref[V34_PRI_CANDIDATES];
     uint8_t pri_cand_bits[V34_PRI_CANDIDATES][V34_PRI_CAND_BITS];
     int pri_cand_mp_len[V34_PRI_CANDIDATES];
+    /*! \brief A descrambler fed differentially decoded bits during TRN */
+    uint32_t pri_shadow_reg;
     /*! \brief True if the 16 point training constellation is being received */
     bool pri_trn16;
     /*! \brief True if the far end's J asked us to use the 16 point constellation in phase 4 */
