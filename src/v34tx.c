@@ -2955,7 +2955,8 @@ static complex_sig_t get_pph_baud(v34_state_t *s)
     if (++s->tx.tone_duration == PPH_SYMBOLS*PPH_REPEATS)
         second_alt_baud_init(s);
     /*endif*/
-    return pph_symbols[i];
+    /* PPh goes at the same level as the other control channel signals */
+    return complex_sig_set(TRAINING_SCALE(TRAINING_AMP*pph_symbols[i].re), TRAINING_SCALE(TRAINING_AMP*pph_symbols[i].im));
 }
 /*- End of function --------------------------------------------------------*/
 

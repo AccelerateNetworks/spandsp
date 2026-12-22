@@ -921,6 +921,18 @@ typedef struct
     uint8_t cc_hist[16];
     /*! \brief The number of control channel symbols received */
     int cc_symbols;
+    /*! \brief The control channel equalizer, T/2 spaced (V34_CC_EQ_LEN taps) */
+    complexf_t cc_eq_coeff[15];
+    complexf_t cc_eq_buf[15];
+    int cc_eq_step;
+    /*! \brief The control channel carrier phase correction */
+    complexf_t cc_rot;
+    /*! \brief Average power of the control channel equalizer input, for its AGC */
+    float cc_eq_power;
+    float cc_eq_power_max;
+    int cc_eq_settle;
+    /*! \brief Mean squared error at the control channel equalizer output */
+    float cc_eq_mse;
     /*! \brief The high carrier selections from our INFO1c, indexed by symbol rate */
     bool pri_high_carrier_table[6];
     /*! \brief Least squares equalizer training accumulators, used during PP */

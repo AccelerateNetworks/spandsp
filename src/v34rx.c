@@ -2196,8 +2196,18 @@ static int l1_l2_analysis(v34_rx_state_t *s, const int16_t amp[], int len)
 }
 /*- End of function --------------------------------------------------------*/
 
+#define V34_CC_EQ_LEN       15
+#define V34_CC_EQ_DELTA     (0.05f/V34_CC_EQ_LEN)
+
 static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
 {
+    complexf_t y;
+    complexf_t target;
+    complexf_t err;
+    complexf_t z;
+    float gain;
+    float v;
+    int k;
     int i;
     int data_bits;
     mp_t mp;
@@ -2217,11 +2227,85 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
     s->eq_step = (s->eq_step + 1) & V34_EQUALIZER_MASK;
 #endif
 
+    /* A T/2 spaced equalizer, which learns from QPSK decisions (V.34/10.2.4 sends every
+       control channel signal as a point of the 4 point constellation, apart from PPh,
+       whose 45 degree steps also land on it). An AGC keeps its input near unit power. */
+    v = sample->re*sample->re + sample->im*sample->im;
+    /* Fast attack, so the start of a signal after silence does not swamp the equalizer */
+    s->cc_eq_power += (v - s->cc_eq_power)*((v > s->cc_eq_power)  ?  0.1f  :  0.005f);
+    gain = (s->cc_eq_power > 1.0e-10f)  ?  1.0f/sqrtf(s->cc_eq_power)  :  1.0f;
+    s->cc_eq_buf[s->cc_eq_step] = complex_setf(sample->re*gain, sample->im*gain);
+    if (++s->cc_eq_step >= V34_CC_EQ_LEN)
+        s->cc_eq_step = 0;
+    /*endif*/
+
     /* On alternate insertions we have a whole baud and must process it. */
     if ((s->baud_half ^= 1))
         return;
     /*endif*/
     cc_symbol_sync(s);
+
+    y = complex_setf(0.0f, 0.0f);
+    for (i = 0;  i < V34_CC_EQ_LEN;  i++)
+    {
+        k = (s->cc_eq_step + i) % V34_CC_EQ_LEN;
+        y.re += s->cc_eq_coeff[i].re*s->cc_eq_buf[k].re - s->cc_eq_coeff[i].im*s->cc_eq_buf[k].im;
+        y.im += s->cc_eq_coeff[i].re*s->cc_eq_buf[k].im + s->cc_eq_coeff[i].im*s->cc_eq_buf[k].re;
+    }
+    /*endfor*/
+    /* A phase locked loop puts the points on the 45 degree diagonals. It uses the 4th
+       power of the point, which needs no decisions, so it cannot sit half way between
+       two points, as decision directed adaptation can. */
+    z = y;
+    y.re = z.re*s->cc_rot.re - z.im*s->cc_rot.im;
+    y.im = z.re*s->cc_rot.im + z.im*s->cc_rot.re;
+    {
+        complexf_t y2;
+        float y4re;
+        float y4im;
+        float ph;
+
+        y2.re = y.re*y.re - y.im*y.im;
+        y2.im = 2.0f*y.re*y.im;
+        y4re = y2.re*y2.re - y2.im*y2.im;
+        y4im = 2.0f*y2.re*y2.im;
+        /* For a point on a diagonal, y^4 is negative real */
+        ph = atan2f(-y4im, -y4re)/4.0f;
+        ph *= (s->cc_eq_settle > 8)  ?  0.05f  :  0.2f;
+        y2 = s->cc_rot;
+        s->cc_rot.re = y2.re*cosf(ph) + y2.im*sinf(ph);
+        s->cc_rot.im = y2.im*cosf(ph) - y2.re*sinf(ph);
+    }
+    /* Nearest point of the 4 point constellation, at unit magnitude */
+    target.re = (y.re >= 0.0f)  ?  0.7071068f  :  -0.7071068f;
+    target.im = (y.im >= 0.0f)  ?  0.7071068f  :  -0.7071068f;
+    /* The error, turned back to the equalizer's own output */
+    z.re = target.re - y.re;
+    z.im = target.im - y.im;
+    err.re = z.re*s->cc_rot.re + z.im*s->cc_rot.im;
+    err.im = z.im*s->cc_rot.re - z.re*s->cc_rot.im;
+    s->cc_eq_mse += (z.re*z.re + z.im*z.im - s->cc_eq_mse)*0.02f;
+    /* Only adapt while there is a signal, and once the AGC has settled on it */
+    if (s->cc_eq_power > s->cc_eq_power_max)
+        s->cc_eq_power_max = s->cc_eq_power;
+    else
+        s->cc_eq_power_max *= 0.999f;
+    /*endif*/
+    /* The floor is about -48dBm0 */
+    if (s->cc_eq_power > 0.1f*s->cc_eq_power_max  &&  s->cc_eq_power > 0.01f)
+        s->cc_eq_settle++;
+    else
+        s->cc_eq_settle = 0;
+    /*endif*/
+    for (i = 0;  s->cc_eq_settle > 8  &&  i < V34_CC_EQ_LEN;  i++)
+    {
+        k = (s->cc_eq_step + i) % V34_CC_EQ_LEN;
+        /* coeff += mu.err.conj(x) */
+        s->cc_eq_coeff[i].re += V34_CC_EQ_DELTA*(err.re*s->cc_eq_buf[k].re + err.im*s->cc_eq_buf[k].im);
+        s->cc_eq_coeff[i].im += V34_CC_EQ_DELTA*(err.im*s->cc_eq_buf[k].re - err.re*s->cc_eq_buf[k].im);
+    }
+    /*endfor*/
+    sample = &y;
 
     /* Slice the phase difference, to get a pair of data bits */
     ang1 = arctan2(sample->re, sample->im);
@@ -2446,6 +2530,18 @@ void v34_rx_cc_start(v34_rx_state_t *s)
     /*endfor*/
     s->cc_ted.baud_phase = 0;
     s->last_sample = complex_setf(1.0f, 0.0f);
+    memset(s->cc_eq_coeff, 0, sizeof(s->cc_eq_coeff));
+    memset(s->cc_eq_buf, 0, sizeof(s->cc_eq_buf));
+    /* The newest sample is at the end of the buffer. The start tap must be a whole number
+       of symbols (an even number of taps) older than the newest sample, which is the one
+       taken at the symbol instant. */
+    s->cc_eq_coeff[V34_CC_EQ_LEN - 1 - 6] = complex_setf(1.0f, 0.0f);
+    s->cc_eq_step = 0;
+    s->cc_rot = complex_setf(1.0f, 0.0f);
+    s->cc_eq_power = 0.0f;
+    s->cc_eq_power_max = 0.0f;
+    s->cc_eq_settle = 0;
+    s->cc_eq_mse = 1.0f;
     s->cc_pph_seen = false;
     s->cc_symbols = 0;
     memset(s->cc_hist, 0xFF, sizeof(s->cc_hist));
