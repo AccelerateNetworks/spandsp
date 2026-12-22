@@ -2683,6 +2683,8 @@ void v34_rx_cc_resync(v34_rx_state_t *s)
     s->cc_half_sh_count[1] = 0;
     s->cc_half_change[0] = -1;
     s->cc_half_change[1] = -1;
+    s->cc_half_last[0] = complex_setf(0.0f, 0.0f);
+    s->cc_half_last[1] = complex_setf(0.0f, 0.0f);
     s->cc_quiet_count = 0;
     s->cc_eq_settle = 0;
     s->cc_eq_power_max = 0.0f;

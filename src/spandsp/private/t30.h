@@ -51,6 +51,9 @@ struct t30_state_s
 
     /*! \brief Internet aware FAX mode bit mask. */
     int iaf;
+    /*! \brief True when the modem is V.34 half-duplex, so T.30 Annex F applies: no TCF,
+               and ECM only */
+    bool v34_mode;
     /*! \brief A bit mask of the currently supported modem types. */
     int supported_modems;
     /*! \brief A bit mask of the currently supported image compression modes for use

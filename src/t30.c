@@ -3282,6 +3282,20 @@ static int process_rx_dcs(t30_state_t *s, const uint8_t *msg, int len)
         s->operation_in_progress = OPERATION_IN_PROGRESS_T4_RX;
     }
     /*endif*/
+    if (s->v34_mode)
+    {
+        /* T.30 Annex F: there is no TCF with V.34. Confirm straight away. */
+        if (!s->error_correcting_mode)
+            span_log(&s->logging, SPAN_LOG_WARNING, "V.34 without ECM, which T.30 Annex F does not allow\n");
+        /*endif*/
+        s->short_train = true;
+        rx_start_page(s);
+        set_phase(s, T30_PHASE_B_TX);
+        set_state(s, T30_STATE_F_CFR);
+        send_cfr_sequence(s, true);
+        return 0;
+    }
+    /*endif*/
     if (!(s->iaf & T30_IAF_MODE_NO_TCF))
     {
         /* TCF is always sent with long training */
@@ -5811,7 +5825,9 @@ static void process_rx_control_msg(t30_state_t *s, const uint8_t *msg, int len)
 
 static void queue_phase(t30_state_t *s, int phase)
 {
-    if (s->rx_signal_present)
+    /* With V.34 (T.30 Annex F) the control channel carrier stays up, so there is no carrier
+       drop to wait for */
+    if (s->rx_signal_present  &&  !s->v34_mode)
     {
         /* We need to wait for that signal to go away */
         if (s->next_phase != T30_PHASE_IDLE)
@@ -7197,7 +7213,15 @@ SPAN_DECLARE(void) t30_front_end_status(void *user_data, int status)
         case T30_STATE_D:
             if (send_dcs_sequence(s, false))
             {
-                if ((s->iaf & T30_IAF_MODE_NO_TCF))
+                if (s->v34_mode)
+                {
+                    /* T.30 Annex F: there is no TCF with V.34. Wait for CFR. */
+                    s->short_train = true;
+                    set_phase(s, T30_PHASE_B_RX);
+                    timer_t4_start(s);
+                    set_state(s, T30_STATE_D_POST_TCF);
+                }
+                else if ((s->iaf & T30_IAF_MODE_NO_TCF))
                 {
                     /* Skip the trainability test */
                     s->retries = 0;

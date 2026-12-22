@@ -457,6 +457,13 @@ SPAN_DECLARE(void) t30_set_tx_file(t30_state_t *s, const char *file, int start_p
     \param iaf Bitmap of values from enum t30_iaf_mode_e. */
 SPAN_DECLARE(void) t30_set_iaf_mode(t30_state_t *s, int iaf);
 
+/*! Tell the T.30 engine whether the modem is V.34 half-duplex (T.30 Annex F), which
+    has no training check (TCF), and must use ECM.
+    \brief Set V.34 half-duplex (Annex F) operation.
+    \param s The T.30 context.
+    \param v34_mode True for V.34 half-duplex operation. */
+SPAN_DECLARE(void) t30_set_v34_mode(t30_state_t *s, bool v34_mode);
+
 /*! Specify if error correction mode (ECM) is allowed by a T.30 context.
     \brief Select ECM capability.
     \param s The T.30 context.

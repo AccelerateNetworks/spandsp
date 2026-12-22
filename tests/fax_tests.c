@@ -1192,7 +1192,12 @@ int main(int argc, char *argv[])
             }
             /*endif*/
 
-            t30_set_supported_modems(chain[i].t30_state, supported_modems);
+            /* FAX_TESTS_NO_V34=n leaves V.34 out at chain position n, to test the fallback */
+            if (getenv("FAX_TESTS_NO_V34")  &&  atoi(getenv("FAX_TESTS_NO_V34")) == i)
+                t30_set_supported_modems(chain[i].t30_state, supported_modems & ~T30_SUPPORT_V34HDX);
+            else
+                t30_set_supported_modems(chain[i].t30_state, supported_modems);
+            /*endif*/
             t30_set_supported_t30_features(chain[i].t30_state,
                                            T30_SUPPORT_IDENTIFICATION
                                          | T30_SUPPORT_SELECTIVE_POLLING

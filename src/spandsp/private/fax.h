@@ -41,6 +41,45 @@ struct fax_state_s
     fax_modems_state_t modems;
     /*! \brief V.8 */
     v8_state_t v8;
+#if defined(SPANDSP_SUPPORT_V34)
+    /*! \brief Where we are with V.8 and V.34 (FAX_V34_xxx) */
+    int v34_phase;
+    /*! \brief True once V.8 has finished sending */
+    bool v8_tx_done;
+    /*! \brief True if we are the V.34 half-duplex source, which sends the image */
+    bool v34_source;
+    /*! \brief True once the control channel has first come up */
+    bool v34_cc_up;
+    /*! \brief The source sends ones on the control channel before the primary channel
+               (T.30 Annex F), and counts them */
+    bool v34_send_ones;
+    /*! \brief True from asking for the primary channel to turn off, until control channel
+               data starts. Frames T.30 queues meanwhile wait. */
+    bool v34_hold_hdlc;
+    /*! \brief The last 8 HDLC bits sent, to find the end of a flag */
+    int v34_last8;
+    /*! \brief Ones still to send, to close a broken flag with an abort */
+    int v34_abort_bits;
+    /*! \brief Samples left in a pause T.30 asked for */
+    int v34_pause_samples;
+    /*! \brief True once T.30 has shut down the HDLC transmitter. Flags follow until the
+               next restart. */
+    bool v34_hdlc_ended;
+    int v34_ones_sent;
+    /*! \brief True once the far end's control channel has gone quiet */
+    bool v34_far_quiet;
+    /*! \brief The recipient waits for 40 ones on the control channel, before it goes
+               quiet and receives the primary channel (T.30 Annex F) */
+    bool v34_wait_ones;
+    int v34_ones_run;
+    /*! \brief The V.34 transmit stage at the last bit taken, to spot the start of data */
+    int v34_last_tx_stage;
+    /*! \brief Bits of preamble flags still to send */
+    int v34_preamble_bits;
+    /*! \brief The last modem types T.30 asked for, to replay if V.8 does not lead to V.34 */
+    int last_rx_type[4];
+    int last_tx_type[4];
+#endif
 
     /*! \brief Error and flow logging control */
     logging_state_t logging;

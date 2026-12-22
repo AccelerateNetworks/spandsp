@@ -149,14 +149,353 @@ static void tone_detected(void *user_data, int tone, int level, int delay)
 }
 /*- End of function --------------------------------------------------------*/
 
+#if defined(SPANDSP_SUPPORT_V34)
+/* Where a FAX with V.34 support is in its start up */
+enum
+{
+    /* No V.34. T.30 drives the V.21, V.27ter, V.29 and V.17 modems as usual. */
+    FAX_V34_OFF = 0,
+    /* V.8 will start when the line is first used */
+    FAX_V34_V8_PENDING,
+    /* V.8 is running */
+    FAX_V34_V8,
+    /* V.34 half-duplex is running, and carries all T.30 traffic (T.30 Annex F) */
+    FAX_V34_ACTIVE
+};
+
+static void fax_set_rx_type(void *user_data, int type, int bit_rate, int short_train, int use_hdlc);
+static void fax_set_tx_type(void *user_data, int type, int bit_rate, int short_train, int use_hdlc);
+
+static void v34_fallback(fax_state_t *s)
+{
+    /* V.8 did not lead to V.34, so carry on as an ordinary FAX, with whatever T.30
+       last asked for */
+    span_log(&s->logging, SPAN_LOG_FLOW, "No V.34. Continuing with the V.17, V.29 and V.27ter modems\n");
+    s->v34_phase = FAX_V34_OFF;
+    t30_set_v34_mode(&s->t30, false);
+    s->modems.current_rx_type = -1;
+    s->modems.current_tx_type = -1;
+    fax_set_rx_type(s, s->last_rx_type[0], s->last_rx_type[1], s->last_rx_type[2], s->last_rx_type[3]);
+    if (s->last_tx_type[0] == T30_MODEM_CED)
+    {
+        /* ANSam has already served as CED */
+        fax_set_tx_type(s, T30_MODEM_NONE, 0, false, false);
+        t30_front_end_status(&s->t30, T30_FRONT_END_SEND_STEP_COMPLETE);
+    }
+    else
+    {
+        fax_set_tx_type(s, s->last_tx_type[0], s->last_tx_type[1], s->last_tx_type[2], s->last_tx_type[3]);
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+
+static int v34_hdlc_end(fax_state_t *s)
+{
+    /* T.30 has shut down the HDLC transmitter. With V.21 the modem would stop now, and
+       that would tell T.30 the step is complete. Here the control channel, or the
+       primary channel, keeps going with flags until told otherwise. The HDLC transmitter
+       has nothing useful to say until it is restarted. Set this up before telling T.30,
+       as T.30 may start its next transmission straight away. */
+    s->v34_hdlc_ended = true;
+    /* Send one whole flag, starting with this 0 */
+    s->v34_preamble_bits = 7;
+    t30_front_end_status(&s->t30, T30_FRONT_END_SEND_STEP_COMPLETE);
+    return 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_hdlc_restart(fax_state_t *s)
+{
+    /* As with the other modems, T.30 starts each transmission with a fresh HDLC transmitter */
+    hdlc_tx_restart(&s->modems.hdlc_tx);
+    s->v34_last8 = 0x7E;
+    s->v34_hdlc_ended = false;
+    if (s->modems.fast_modems.v34.tx.stage == V34_TX_STAGE_HDX_CC_DATA)
+    {
+        /* The control channel is running, so this cuts the stream. Close whatever was in
+           progress with an abort, and send some flags before the first frame. */
+        s->v34_abort_bits = 8;
+        s->v34_preamble_bits = 8*3;
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static int v34_get_bit(void *user_data)
+{
+    fax_state_t *s;
+    v34_state_t *v;
+    int bit;
+
+    s = (fax_state_t *) user_data;
+    v = &s->modems.fast_modems.v34;
+    if (v->tx.stage != s->v34_last_tx_stage)
+    {
+        /* The start of control channel or primary channel data. T.30 Annex F asks for at
+           least 2 flags before the first frame on the control channel. Start the primary
+           channel with flags too. */
+        s->v34_last_tx_stage = v->tx.stage;
+        s->v34_preamble_bits = 8*((v->tx.stage == V34_TX_STAGE_HDX_CC_DATA)  ?  4  :  20);
+        s->v34_abort_bits = 0;
+        if (v->tx.stage == V34_TX_STAGE_HDX_CC_DATA  ||  v->tx.stage == V34_TX_STAGE_DATA)
+            s->v34_hold_hdlc = false;
+        /*endif*/
+    }
+    /*endif*/
+    if ((s->v34_hold_hdlc  ||  (s->v34_send_ones  &&  v->tx.stage == V34_TX_STAGE_HDX_CC_DATA))
+        &&
+        !s->v34_hdlc_ended
+        &&
+        (s->v34_last8 & 0xFF) != 0x7E)
+    {
+        /* Carry on until the end of a flag, so the HDLC stream breaks only between flags */
+        if ((bit = hdlc_tx_get_bit(&s->modems.hdlc_tx)) == SIG_STATUS_END_OF_DATA)
+            bit = v34_hdlc_end(s);
+        /*endif*/
+        s->v34_last8 = (s->v34_last8 << 1) | bit;
+        return bit;
+    }
+    /*endif*/
+    if (s->v34_hold_hdlc)
+    {
+        /* The primary channel finishes its mapping frame before it turns off. Fill it with
+           ones, and keep T.30's next frame for the control channel. */
+        return 1;
+    }
+    /*endif*/
+    if (s->v34_send_ones  &&  v->tx.stage == V34_TX_STAGE_HDX_CC_DATA)
+    {
+        /* T.30 Annex F: ones on the control channel, until the recipient is quiet, and
+           we have sent at least 40 */
+        s->v34_ones_sent++;
+        if (s->v34_far_quiet  &&  s->v34_ones_sent >= 40)
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "V.34 recipient quiet after %d ones. Starting the primary channel\n", s->v34_ones_sent);
+            s->v34_send_ones = false;
+            /* Nothing more goes on the control channel. T.30's image frames wait for the
+               primary channel. */
+            s->v34_hold_hdlc = true;
+            v34_half_duplex_change_mode(v, V34_HALF_DUPLEX_PRIMARY_CHANNEL);
+        }
+        /*endif*/
+        return 1;
+    }
+    /*endif*/
+    if (s->v34_abort_bits > 0)
+    {
+        s->v34_abort_bits--;
+        s->v34_last8 = (s->v34_last8 << 1) | 1;
+        return 1;
+    }
+    /*endif*/
+    if (s->v34_preamble_bits > 0)
+    {
+        /* Whole flags, 0x7E, so the last bit before the frame is a 0 */
+        s->v34_preamble_bits--;
+        bit = (0x7E >> (s->v34_preamble_bits & 7)) & 1;
+        s->v34_last8 = (s->v34_last8 << 1) | bit;
+        return bit;
+    }
+    /*endif*/
+    if (s->v34_hdlc_ended)
+    {
+        /* Idle with flags until T.30 starts something new */
+        s->v34_preamble_bits = 7;
+        s->v34_last8 <<= 1;
+        return 0;
+    }
+    /*endif*/
+    if ((bit = hdlc_tx_get_bit(&s->modems.hdlc_tx)) == SIG_STATUS_END_OF_DATA)
+        bit = v34_hdlc_end(s);
+    /*endif*/
+    s->v34_last8 = (s->v34_last8 << 1) | bit;
+    return bit;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_put_bit(void *user_data, int bit)
+{
+    fax_state_t *s;
+    v34_state_t *v;
+
+    s = (fax_state_t *) user_data;
+    v = &s->modems.fast_modems.v34;
+    if (bit < 0)
+    {
+        span_log(&s->logging, SPAN_LOG_FLOW, "V.34 rx status is %s (%d)\n", signal_status_to_str(bit), bit);
+        switch (bit)
+        {
+        case SIG_STATUS_CARRIER_UP:
+            /* The control channel is up (E seen) */
+            s->v34_far_quiet = false;
+            if (!s->v34_cc_up)
+            {
+                s->v34_cc_up = true;
+                span_log(&s->logging, SPAN_LOG_FLOW, "V.34 control channel up. Starting T.30\n");
+                /* The answering side sends DIS once the control channel is up. CED has
+                   no place here, so tell T.30 it is done. */
+                if (s->last_tx_type[0] == T30_MODEM_CED)
+                    t30_front_end_status(&s->t30, T30_FRONT_END_SEND_STEP_COMPLETE);
+                /*endif*/
+            }
+            /*endif*/
+            break;
+        case SIG_STATUS_CARRIER_DOWN:
+            if (v->rx.current_demodulator == V34_MODULATION_CC)
+            {
+                /* The far end's control channel has gone quiet */
+                s->v34_far_quiet = true;
+            }
+            /*endif*/
+            break;
+        }
+        /*endswitch*/
+        hdlc_rx_put_bit(&s->modems.hdlc_rx, bit);
+        return;
+    }
+    /*endif*/
+    if (s->v34_wait_ones  &&  v->rx.current_demodulator == V34_MODULATION_CC)
+    {
+        s->v34_ones_run = (bit)  ?  s->v34_ones_run + 1  :  0;
+        if (s->v34_ones_run >= 40)
+        {
+            /* T.30 Annex F: the source is ready to send the image */
+            span_log(&s->logging, SPAN_LOG_FLOW, "V.34 control channel ones seen. Going quiet for the primary channel\n");
+            s->v34_wait_ones = false;
+            v34_half_duplex_change_mode(v, V34_HALF_DUPLEX_PRIMARY_CHANNEL);
+            return;
+        }
+        /*endif*/
+    }
+    /*endif*/
+    hdlc_rx_put_bit(&s->modems.hdlc_rx, bit);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_start(fax_state_t *s, bool source)
+{
+    v34_state_t *v;
+    int baud_rate;
+    int bit_rate;
+
+    /* The highest rates, unless told otherwise for testing */
+    baud_rate = 3429;
+    bit_rate = 33600;
+    if (getenv("SPANDSP_V34_BAUD_RATE"))
+        baud_rate = atoi(getenv("SPANDSP_V34_BAUD_RATE"));
+    /*endif*/
+    if (getenv("SPANDSP_V34_BIT_RATE"))
+        bit_rate = atoi(getenv("SPANDSP_V34_BIT_RATE"));
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Starting V.34 half-duplex as the %s, up to %d baud, %dbps\n", (source)  ?  "source"  :  "recipient", baud_rate, bit_rate);
+    v = &s->modems.fast_modems.v34;
+    v34_init(v, baud_rate, bit_rate, s->t30.calling_party, false, v34_get_bit, s, v34_put_bit, s);
+    span_log_set_level(v34_get_logging_state(v), span_log_get_level(&s->logging));
+    v34_half_duplex_change_mode(v, (source)  ?  V34_HALF_DUPLEX_SOURCE  :  V34_HALF_DUPLEX_RECIPIENT);
+    s->modems.fast_modem = -1;
+    s->v34_source = source;
+    s->v34_cc_up = false;
+    s->v34_send_ones = false;
+    s->v34_hold_hdlc = false;
+    s->v34_last8 = 0x7E;
+    s->v34_abort_bits = 0;
+    s->v34_pause_samples = 0;
+    s->v34_hdlc_ended = false;
+    s->v34_wait_ones = false;
+    s->v34_far_quiet = false;
+    s->v34_last_tx_stage = -1;
+    s->v34_preamble_bits = 0;
+    hdlc_rx_init(&s->modems.hdlc_rx, false, true, 2, fax_modems_hdlc_accept, &s->modems);
+    s->v34_phase = FAX_V34_ACTIVE;
+    t30_set_v34_mode(&s->t30, true);
+}
+/*- End of function --------------------------------------------------------*/
+#endif
+
 static void v8_handler(void *user_data, v8_parms_t *result)
 {
     fax_state_t *s;
 
     s = (fax_state_t *) user_data;
-    span_log(&s->logging, SPAN_LOG_FLOW, "V.8 report received\n");
+    span_log(&s->logging, SPAN_LOG_FLOW, "V.8 report received - %d\n", result->status);
+#if defined(SPANDSP_SUPPORT_V34)
+    if (s->v34_phase != FAX_V34_V8)
+        return;
+    /*endif*/
+    switch (result->status)
+    {
+    case V8_STATUS_V8_OFFERED:
+        /* Accept only what we can do */
+        result->jm_cm.modulations &= (V8_MOD_V21 | V8_MOD_V27TER | V8_MOD_V29 | V8_MOD_V17 | V8_MOD_V34HDX);
+        break;
+    case V8_STATUS_V8_CALL:
+        if ((result->jm_cm.modulations & V8_MOD_V34HDX)
+            &&
+            (result->jm_cm.call_function == V8_CALL_T30_TX  ||  result->jm_cm.call_function == V8_CALL_T30_RX))
+        {
+            /* The call function is the calling terminal's. If it will send, it is the source. */
+            v34_start(s, (result->jm_cm.call_function == V8_CALL_T30_TX) == s->t30.calling_party);
+        }
+        else
+        {
+            v34_fallback(s);
+        }
+        /*endif*/
+        break;
+    case V8_STATUS_NON_V8_CALL:
+    case V8_STATUS_FAX_CNG_TONE_RECEIVED:
+    case V8_STATUS_FAILED:
+        /* A CNG tone, rather than CM, means a FAX machine without V.8 */
+        v34_fallback(s);
+        break;
+    }
+    /*endswitch*/
+#endif
 }
 /*- End of function --------------------------------------------------------*/
+
+#if defined(SPANDSP_SUPPORT_V34)
+static void v8_begin(fax_state_t *s)
+{
+    v8_parms_t v8_parms;
+
+    /* V.34 fax needs ECM (T.30 Annex F) */
+    if (!(s->t30.supported_modems & T30_SUPPORT_V34HDX)  ||  !s->t30.ecm_allowed)
+    {
+        s->v34_phase = FAX_V34_OFF;
+        return;
+    }
+    /*endif*/
+    /* The calling side says whether it will send or receive. It sends if it has a
+       document to send. */
+    memset(&v8_parms, 0, sizeof(v8_parms));
+    v8_parms.modem_connect_tone = MODEM_CONNECT_TONES_ANSAM_PR;
+    v8_parms.jm_cm.call_function = (s->t30.tx_file[0])  ?  V8_CALL_T30_TX  :  V8_CALL_T30_RX;
+    v8_parms.jm_cm.modulations = V8_MOD_V21 | V8_MOD_V34HDX;
+    if (s->t30.supported_modems & T30_SUPPORT_V27TER)
+        v8_parms.jm_cm.modulations |= V8_MOD_V27TER;
+    /*endif*/
+    if (s->t30.supported_modems & T30_SUPPORT_V29)
+        v8_parms.jm_cm.modulations |= V8_MOD_V29;
+    /*endif*/
+    if (s->t30.supported_modems & T30_SUPPORT_V17)
+        v8_parms.jm_cm.modulations |= V8_MOD_V17;
+    /*endif*/
+    v8_parms.jm_cm.protocols = V8_PROTOCOL_NONE;
+    v8_parms.jm_cm.pcm_modem_availability = 0;
+    v8_parms.jm_cm.pstn_access = 0;
+    v8_parms.jm_cm.nsf = -1;
+    v8_parms.jm_cm.t66 = -1;
+    v8_restart(&s->v8, s->t30.calling_party, &v8_parms);
+    span_log_set_level(v8_get_logging_state(&s->v8), span_log_get_level(&s->logging));
+    s->v8_tx_done = false;
+    s->v34_phase = FAX_V34_V8;
+    span_log(&s->logging, SPAN_LOG_FLOW, "Starting V.8, offering V.34 half-duplex\n");
+}
+/*- End of function --------------------------------------------------------*/
+#endif
 
 static void hdlc_underflow_handler(void *user_data)
 {
@@ -179,6 +518,25 @@ SPAN_DECLARE(int) fax_rx(fax_state_t *s, int16_t *amp, int len)
     for (i = 0;  i < len;  i++)
         amp[i] = dc_restore(&s->modems.dc_restore, amp[i]);
     /*endfor*/
+#if defined(SPANDSP_SUPPORT_V34)
+    if (s->v34_phase == FAX_V34_V8_PENDING)
+        v8_begin(s);
+    /*endif*/
+    if (s->v34_phase == FAX_V34_V8  ||  (s->v34_phase == FAX_V34_ACTIVE  &&  !s->v8_tx_done))
+    {
+        v8_rx(&s->v8, amp, len);
+        t30_timer_update(&s->t30, len);
+        return 0;
+    }
+    /*endif*/
+    if (s->v34_phase == FAX_V34_ACTIVE)
+    {
+        v34_rx(&s->modems.fast_modems.v34, amp, len);
+        t30_timer_update(&s->t30, len);
+        return 0;
+    }
+    /*endif*/
+#endif
     if (s->modems.rx_handler)
         s->modems.rx_handler(s->modems.rx_user_data, amp, len);
     /*endif*/
@@ -227,6 +585,46 @@ SPAN_DECLARE(int) fax_tx(fax_state_t *s, int16_t *amp, int max_len)
     required_len = max_len;
 #endif
     len = 0;
+#if defined(SPANDSP_SUPPORT_V34)
+    if (s->v34_phase == FAX_V34_V8_PENDING)
+        v8_begin(s);
+    /*endif*/
+    if (s->v34_phase == FAX_V34_V8  ||  (s->v34_phase == FAX_V34_ACTIVE  &&  !s->v8_tx_done))
+    {
+        if ((len = v8_tx(&s->v8, amp, max_len)) < max_len)
+            s->v8_tx_done = true;
+        /*endif*/
+    }
+    /*endif*/
+    if (s->v34_phase == FAX_V34_ACTIVE  &&  s->v34_pause_samples > 0)
+    {
+        if ((s->v34_pause_samples -= max_len) <= 0)
+        {
+            s->v34_pause_samples = 0;
+            t30_front_end_status(&s->t30, T30_FRONT_END_SEND_STEP_COMPLETE);
+        }
+        /*endif*/
+    }
+    /*endif*/
+    if (s->v34_phase == FAX_V34_ACTIVE  &&  s->v8_tx_done)
+    {
+        if (s->modems.transmit)
+            len += v34_tx(&s->modems.fast_modems.v34, &amp[len], max_len - len);
+        /*endif*/
+    }
+    /*endif*/
+    if (s->v34_phase == FAX_V34_V8  ||  s->v34_phase == FAX_V34_ACTIVE)
+    {
+        if (len < max_len)
+        {
+            memset(&amp[len], 0, (max_len - len)*sizeof(int16_t));
+            len = max_len;
+        }
+        /*endif*/
+        return len;
+    }
+    /*endif*/
+#endif
     while (s->modems.transmit  &&  (len += s->modems.tx_handler(s->modems.tx_user_data, &amp[len], max_len - len)) < max_len)
     {
         /* Allow for a change of tx handler within a block */
@@ -292,6 +690,44 @@ static void fax_set_rx_type(void *user_data, int type, int bit_rate, int short_t
     /*endif*/
 #endif
     span_log(&s->logging, SPAN_LOG_FLOW, "Set rx type %s (%d)\n", t30_modem_to_str(type), type);
+#if defined(SPANDSP_SUPPORT_V34)
+    if (s->v34_phase != FAX_V34_OFF)
+    {
+        s->last_rx_type[0] = type;
+        s->last_rx_type[1] = bit_rate;
+        s->last_rx_type[2] = short_train;
+        s->last_rx_type[3] = use_hdlc;
+        if (s->v34_phase == FAX_V34_V8_PENDING)
+            goto not_v34;
+        /*endif*/
+        if (s->v34_phase == FAX_V34_ACTIVE)
+        {
+            switch (type)
+            {
+            case T30_MODEM_V17:
+            case T30_MODEM_V27TER:
+            case T30_MODEM_V29:
+            case T30_MODEM_V34HDX:
+                /* An image is to come. Wait for the source's ones on the control channel. */
+                if (!s->v34_source)
+                {
+                    s->v34_wait_ones = true;
+                    s->v34_ones_run = 0;
+                }
+                /*endif*/
+                break;
+            case T30_MODEM_DONE:
+                span_log(&s->logging, SPAN_LOG_FLOW, "FAX exchange complete\n");
+                break;
+            }
+            /*endswitch*/
+        }
+        /*endif*/
+        return;
+    }
+    /*endif*/
+not_v34:
+#endif
     if (t->current_rx_type == type)
         return;
     /*endif*/
@@ -347,6 +783,77 @@ static void fax_set_tx_type(void *user_data, int type, int bit_rate, int short_t
     /*endif*/
 #endif
     span_log(&s->logging, SPAN_LOG_FLOW, "Set tx type %s (%d)\n", t30_modem_to_str(type), type);
+#if defined(SPANDSP_SUPPORT_V34)
+    if (s->v34_phase != FAX_V34_OFF)
+    {
+        s->last_tx_type[0] = type;
+        s->last_tx_type[1] = bit_rate;
+        s->last_tx_type[2] = short_train;
+        s->last_tx_type[3] = use_hdlc;
+        if (s->v34_phase == FAX_V34_V8_PENDING)
+            goto not_v34;
+        /*endif*/
+        if (s->v34_phase == FAX_V34_ACTIVE)
+        {
+            switch (type)
+            {
+            case T30_MODEM_V21:
+                /* T.30 frames go on the control channel. If we are sending an image on the
+                   primary channel, turn it off and go back to the control channel. As with
+                   the other modems, start the HDLC transmitter afresh. */
+                v34_hdlc_restart(s);
+                t->transmit = true;
+                s->v34_send_ones = false;
+                if (s->v34_source  &&  s->modems.fast_modems.v34.tx.stage == V34_TX_STAGE_DATA)
+                {
+                    if (v34_half_duplex_change_mode(&s->modems.fast_modems.v34, V34_HALF_DUPLEX_CONTROL_CHANNEL) == 0)
+                        s->v34_hold_hdlc = true;
+                    /*endif*/
+                }
+                /*endif*/
+                break;
+            case T30_MODEM_V17:
+            case T30_MODEM_V27TER:
+            case T30_MODEM_V29:
+            case T30_MODEM_V34HDX:
+                /* Send an image. First send ones on the control channel, until the recipient
+                   goes quiet (T.30 Annex F). */
+                v34_hdlc_restart(s);
+                t->transmit = true;
+                if (s->v34_source)
+                {
+                    if (!use_hdlc)
+                        span_log(&s->logging, SPAN_LOG_WARNING, "V.34 image without ECM\n");
+                    /*endif*/
+                    s->v34_send_ones = true;
+                    s->v34_ones_sent = 0;
+                    s->v34_far_quiet = false;
+                }
+                /*endif*/
+                break;
+            case T30_MODEM_PAUSE:
+                /* The modem carries on, but T.30 needs to know when the pause is over */
+                s->v34_pause_samples = milliseconds_to_samples(short_train);
+                if (s->v34_pause_samples <= 0)
+                    s->v34_pause_samples = 1;
+                /*endif*/
+                break;
+            case T30_MODEM_DONE:
+                span_log(&s->logging, SPAN_LOG_FLOW, "FAX exchange complete\n");
+                t->transmit = false;
+                break;
+            default:
+                /* The control channel keeps going between messages */
+                break;
+            }
+            /*endswitch*/
+        }
+        /*endif*/
+        return;
+    }
+    /*endif*/
+not_v34:
+#endif
     if (t->current_tx_type == type)
         return;
     /*endif*/
@@ -471,6 +978,13 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party)
     v8_parms.jm_cm.nsf = -1;
     v8_parms.jm_cm.t66 = -1;
     v8_restart(&s->v8, calling_party, &v8_parms);
+#if defined(SPANDSP_SUPPORT_V34)
+    /* With V.34 support, V.8 starts when the line is first used, as the call function
+       depends on whether there is a document to send */
+    s->v34_phase = FAX_V34_V8_PENDING;
+    s->v8_tx_done = false;
+    t30_set_v34_mode(&s->t30, false);
+#endif
     t30_restart(&s->t30, calling_party);
 #if defined(LOG_FAX_AUDIO)
     {
