@@ -97,6 +97,14 @@ SPAN_DECLARE(int) v34_rx(v34_state_t *s, const int16_t amp[], int len);
     \param s The modem context.
     \param len The number of samples to fake.
     \return The number of samples unprocessed. */
+/*! Force the receiver straight into phase 3 primary channel reception (waiting for S),
+    without going through phases 1 and 2. This is for testing against recordings.
+    \param s The modem context.
+    \param baud_rate The symbol rate code (0 = 2400 to 5 = 3429).
+    \param high_carrier True for the high carrier.
+    \param phase4_trn16 True if the far end will use the 16 point constellation in phase 4. */
+SPAN_DECLARE(void) v34_rx_force_primary_channel(v34_state_t *s, int baud_rate, int high_carrier, bool phase4_trn16);
+
 SPAN_DECLARE(int) v34_rx_fillin(v34_state_t *s, int len);
 
 /*! Get a snapshot of the current equalizer coefficients.

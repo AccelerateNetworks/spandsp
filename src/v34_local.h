@@ -23,6 +23,13 @@
  * Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  */
 
+/* Raw sample/symbol tracing used while developing the modem. Define V34_DEBUG to get it. */
+#if defined(V34_DEBUG)
+#define V34_DEBUG_PRINTF(...) printf(__VA_ARGS__)
+#else
+#define V34_DEBUG_PRINTF(...) do { } while (0)
+#endif
+
 void log_info0(logging_state_t *log, bool tx, const v34_capabilities_t *cap, int info0_acknowledgement);
 void log_info1c(logging_state_t *log, bool tx, const info1c_t *info1c);
 void log_info1a(logging_state_t *log, bool tx, const info1a_t *info1a);
@@ -31,6 +38,7 @@ void log_infoh(logging_state_t *log, bool tx, const infoh_t *infoh);
 void log_mp(logging_state_t *log, bool tx, const mp_t *mp);
 void log_mph(logging_state_t *log, bool tx, const mph_t *mph);
 
+void v34_rx_primary_channel_start(v34_rx_state_t *s, int baud_rate, int high_carrier);
 int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier);
 void v34_set_working_parameters(v34_parameters_t *s, int baud_rate, int bit_rate, int expanded);
 

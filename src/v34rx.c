@@ -265,11 +265,11 @@ static void pack_output_bitstream(v34_rx_state_t *s)
     /*endif*/
     bitstream_flush(&s->bs, &t);
 #if 0
-    printf("Block ");
+    V34_DEBUG_PRINTF("Block ");
     for (i = 0;  i < (s->b + 7)/8;  i++)
-        printf("%02X ", s->rxbuf[i]);
+        V34_DEBUG_PRINTF("%02X ", s->rxbuf[i]);
     /*endfor*/
-    printf("\n");
+    V34_DEBUG_PRINTF("\n");
 #endif
 
     bitstream_init(&s->bs, true);
@@ -928,9 +928,6 @@ static int process_rx_info1a(v34_rx_state_t *s, info1a_t *info1a, uint8_t buf[])
     if ((info1a->freq_offset & 0x200))
         info1a->freq_offset = -(info1a->freq_offset ^ 0x3FF) - 1;
     /*endif*/
-    s->baud_rate = info1a->baud_rate_c_to_a;
-    s->v34_carrier_phase_rate = dds_phase_ratef(carrier_frequency(s->baud_rate, s->high_carrier));
-
     log_info1a(s->logging, false, info1a);
     return 0;
 }
@@ -1146,7 +1143,7 @@ static int process_rx_mph(v34_rx_state_t *s, mph_t *mph, uint8_t buf[])
 static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
 {
     /* Put info0, info1, tone A or tone B bits */
-    printf("Rx bit = %d\n", bit);
+    V34_DEBUG_PRINTF("Rx bit = %d\n", bit);
     s->bitstream = (s->bitstream << 1) | bit;
     switch (s->stage)
     {
@@ -1172,7 +1169,7 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
            a little while since the last one */
         if (s->persistence2 > 20)
         {
-            printf("Rx bit reversal in tone A\n");
+            V34_DEBUG_PRINTF("Rx bit reversal in tone A\n");
             switch (s->received_event)
             {
             case V34_EVENT_REVERSAL_1:
@@ -1224,7 +1221,7 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
            a little while since the last one */
         if (s->persistence2 > 20)
         {
-            printf("Rx bit reversal in tone B\n");
+            V34_DEBUG_PRINTF("Rx bit reversal in tone B\n");
             switch (s->received_event)
             {
             case V34_EVENT_REVERSAL_2:
@@ -1261,7 +1258,7 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
         if ((s->bitstream & 0x3FF) == 0x372)
         {
             span_log(s->logging, SPAN_LOG_FLOW, "Rx - info sync code detected\n");
-            printf("Rx bit info sync code detected\n");
+            V34_DEBUG_PRINTF("Rx bit info sync code detected\n");
             s->crc = 0xFFFF;
             s->bit_count = 1;
         }
@@ -1277,8 +1274,8 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
         if (s->bit_count++ == s->target_bits)
         {
             span_log(s->logging, SPAN_LOG_FLOW, "Rx - info CRC result 0x%x\n", s->crc);
-            printf("Rx bit CRC result 0x%X\n", s->crc);
-            printf("Rx 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\n",
+            V34_DEBUG_PRINTF("Rx bit CRC result 0x%X\n", s->crc);
+            V34_DEBUG_PRINTF("Rx 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\n",
                    s->info_buf[0],
                    s->info_buf[1],
                    s->info_buf[2],
@@ -1310,6 +1307,9 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                 case V34_RX_STAGE_INFO1A:
                     process_rx_info1a(s, &s->info1a, s->info_buf);
                     s->received_event = V34_EVENT_INFO1_OK;
+                    /* Phase 3 starts with the answer modem sending S, at the symbol rate and carrier
+                       it has just chosen for the answer to call direction (V.34/11.3.1.1.1) */
+                    v34_rx_primary_channel_start(s, s->info1a.baud_rate_a_to_c, s->pri_high_carrier_table[s->info1a.baud_rate_a_to_c]);
                     break;
                 }
                 /*endswitch*/
@@ -1410,7 +1410,7 @@ span_log(s->logging, SPAN_LOG_FLOW, "Signal up\n");
         zz.re = sample.re*z.re - sample.im*z.im;
         zz.im = -sample.re*z.im - sample.im*z.re;
         angle = arctan2(zz.im, zz.re);
-        printf("XXX%d, %7d, %f, %f, 0x%08X, %d\n", s->calling_party, amp[i], zz.re, zz.im, angle, angle);
+        V34_DEBUG_PRINTF("XXX%d, %7d, %f, %f, 0x%08X, %d\n", s->calling_party, amp[i], zz.re, zz.im, angle, angle);
         if (abs(angle - s->last_angles[1]) > DDS_PHASE(90.0f)  &&  s->blip_duration > 3)
         {
             put_info_bit(s, 1, i);
@@ -1434,9 +1434,12 @@ span_log(s->logging, SPAN_LOG_FLOW, "Signal up\n");
         s->duration++;
         s->blip_duration += 3;
         dds_advancef(&s->carrier_phase, s->cc_carrier_phase_rate);
+        if (s->current_demodulator == V34_MODULATION_V34)
+            return i + 1;
+        /*endif*/
     }
     /*endfor*/
-    return 0;
+    return len;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -1918,7 +1921,7 @@ static int perform_l1_l2_analysis(v34_rx_state_t *s)
     /*endfor*/
     for (i = 0;  i < 25;  i++)
     {
-        printf("DFT %4d, %12.5f, %12.5f, %12.5f\n",
+        V34_DEBUG_PRINTF("DFT %4d, %12.5f, %12.5f, %12.5f\n",
                i,
                (i + 1)*150.0f,
                s->l1_l2_gains[i],
@@ -2181,7 +2184,7 @@ static int cc_rx(v34_rx_state_t *s, const int16_t amp[], int len)
     float v;
 
     step = 6;
-printf("XYX0 %d\n", len);
+V34_DEBUG_PRINTF("XYX0 %d\n", len);
     for (i = 0;  i < len;  i++)
     {
         s->rrc_filter[s->rrc_filter_step] = amp[i];
@@ -2281,7 +2284,7 @@ printf("XYX0 %d\n", len);
 
             //angle = arctan2(zz.im, zz.re);
             //printf("XYX1 %10.5f %10.5f\n", atan2(zz.re, zz.im), sqrt(zz.re*zz.re + zz.im*zz.im));
-            printf("XYX2 %10.5f %10.5f\n", zz.re, zz.im);
+            V34_DEBUG_PRINTF("XYX2 %10.5f %10.5f\n", zz.re, zz.im);
         }
         /*endif*/
 #if defined(SPANDSP_USE_FIXED_POINT)
@@ -2295,63 +2298,988 @@ printf("XYX0 %d\n", len);
 }
 /*- End of function --------------------------------------------------------*/
 
-static void process_primary_half_baud(v34_rx_state_t *s, const complexf_t *sample)
+/* Primary channel receiver for start-up phases 3 and 4 (V.34/10.1.3, 11.3 and 11.4).
+   The front end is a polyphase band pass filter (the V.34 receive pulse shapers),
+   followed by demodulation to baseband, a T/2 fractionally spaced equalizer, and
+   symbol decisions. Equalizer outputs are normalised so the training constellation
+   points (S, PP, TRN, J, MP, E) have unit magnitude. */
+
+/* T/2 steps, in units of 1/(V34_RX_PULSESHAPER_COEFF_SETS*7) of a sample, for each symbol rate.
+   The symbol rates are 2400*N/D, so a half symbol is 8000*D/(2*2400*N) samples. */
+static const int pri_half_baud_steps[6] =
 {
-#if 0
+    2240,       /* 2400 */
+    1960,       /* 2400*8/7 */
+    1920,       /* 2400*7/6 */
+    1792,       /* 2400*5/4 */
+    1680,       /* 2400*4/3 */
+    1568        /* 2400*10/7 */
+};
+#define PRI_STEP_UNITS          (V34_RX_PULSESHAPER_COEFF_SETS*7)
+#define PRI_EQ_DELTA            0.25f
+#define PRI_S_DETECT_SYMBOLS    32
+#define PRI_TRN_MIN_SYMBOLS     64
+
+static const char *pri_stage_to_str(int stage)
+{
+    switch (stage)
+    {
+    case V34_PRI_RX_IDLE:
+        return "idle";
+    case V34_PRI_RX_WAIT_S:
+        return "wait S";
+    case V34_PRI_RX_S:
+        return "S";
+    case V34_PRI_RX_S_BAR:
+        return "S-bar";
+    case V34_PRI_RX_PP:
+        return "PP";
+    case V34_PRI_RX_TRN:
+        return "TRN";
+    case V34_PRI_RX_DIFF:
+        return "diff";
+    case V34_PRI_RX_WAIT_QUIET:
+        return "wait quiet";
+    }
+    /*endswitch*/
+    return "???";
+}
+/*- End of function --------------------------------------------------------*/
+
+/* Point 0 of the quarter superconstellation, rotated clockwise by q*90 degrees, at unit magnitude. */
+static __inline__ complexf_t pri_quadrant_point(int q)
+{
+    static const complexf_t pts[4] =
+    {
+        { 0.70710678f,  0.70710678f},
+        { 0.70710678f, -0.70710678f},
+        {-0.70710678f, -0.70710678f},
+        {-0.70710678f,  0.70710678f}
+    };
+
+    return pts[q & 3];
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ int pri_quadrant(const complexf_t *z)
+{
+    if (z->re >= 0.0f)
+        return (z->im >= 0.0f)  ?  0  :  1;
+    /*endif*/
+    return (z->im >= 0.0f)  ?  3  :  2;
+}
+/*- End of function --------------------------------------------------------*/
+
+/* Decide a received training point. For the 4 point constellation q is the clockwise
+   rotation of point 0 and p is 0. For the 16 point constellation (V.34/10.1.3.8) p
+   selects one of points 0 to 3 of the quarter superconstellation, and q is the clockwise
+   rotation applied to it. The 16 point constellation is scaled to unit average power. */
+static complexf_t pri_decide(v34_rx_state_t *s, const complexf_t *z, int *q, int *p)
+{
+    static const complexf_t quarter[4] =
+    {
+        { 0.31622777f,  0.31622777f},
+        {-0.94868330f,  0.31622777f},
+        { 0.31622777f, -0.94868330f},
+        {-0.94868330f, -0.94868330f}
+    };
+    complexf_t t;
+    complexf_t best_t;
+    float d;
+    float best;
     int i;
-    complexf_t z;
-    complexf_t zz;
-#if defined(SPANDSP_USE_FIXED_POINT)
-    const complexi_t *target;
-#else
-    const complexf_t *target;
-#endif
-    float v;
-    float p;
-    int bit;
     int j;
-    int32_t angle;
-    int32_t ang;
-    int constellation_state;
-#endif
 
-    /* This routine processes every half a baud, as we put things into the equalizer at the T/2 rate.
-       This routine adapts the position of the half baud samples, which the caller takes. */
-#if 0
-    /* Add a sample to the equalizer's circular buffer, but don't calculate anything at this time. */
-    s->eq_buf[s->eq_step] = *sample;
-    s->eq_step = (s->eq_step + 1) & V34_EQUALIZER_MASK;
-#endif
+    if (!s->pri_trn16)
+    {
+        *q = pri_quadrant(z);
+        *p = 0;
+        return pri_quadrant_point(*q);
+    }
+    /*endif*/
+    best = 1.0e30f;
+    best_t = quarter[0];
+    *q = 0;
+    *p = 0;
+    for (i = 0;  i < 4;  i++)
+    {
+        t = quarter[i];
+        for (j = 0;  j < 4;  j++)
+        {
+            d = (z->re - t.re)*(z->re - t.re) + (z->im - t.im)*(z->im - t.im);
+            if (d < best)
+            {
+                best = d;
+                best_t = t;
+                *q = j;
+                *p = i;
+            }
+            /*endif*/
+            /* Rotate clockwise by 90 degrees */
+            t = complex_setf(t.im, -t.re);
+        }
+        /*endfor*/
+    }
+    /*endfor*/
+    return best_t;
+}
+/*- End of function --------------------------------------------------------*/
 
-    /* On alternate insertions we have a whole baud and must process it. */
-    if ((s->baud_half ^= 1))
+/* V.34/10.1.3.6 */
+static complexf_t pri_pp_point(int i)
+{
+    int k;
+    int l;
+    float ph;
+
+    i %= 48;
+    k = i >> 2;
+    l = i & 3;
+    if (k%3 == 1)
+        ph = (float) M_PI*(k*l + 4)/6.0f;
+    else
+        ph = (float) M_PI*(k*l)/6.0f;
+    /*endif*/
+    return complex_setf(cosf(ph), sinf(ph));
+}
+/*- End of function --------------------------------------------------------*/
+
+/* V.34/10.1.3.7: S alternates point 0 and point 0 rotated counterclockwise by 90 degrees.
+   S-bar alternates point 0 rotated by 180 degrees and by 270 degrees. */
+static __inline__ complexf_t pri_s_point(int n, int bar)
+{
+    static const complexf_t pts[4] =
+    {
+        { 0.70710678f,  0.70710678f},
+        {-0.70710678f,  0.70710678f},
+        {-0.70710678f, -0.70710678f},
+        { 0.70710678f, -0.70710678f}
+    };
+
+    return pts[(n & 1) + ((bar)  ?  2  :  0)];
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ complexf_t pri_mul_conj(const complexf_t *x, const complexf_t *y)
+{
+    /* x*conj(y) */
+    return complex_setf(x->re*y->re + x->im*y->im, x->im*y->re - x->re*y->im);
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ int pri_descramble(v34_rx_state_t *s, uint32_t *reg, int in_bit)
+{
+    int out_bit;
+
+    out_bit = (in_bit ^ (*reg >> s->scrambler_tap) ^ (*reg >> (23 - 1))) & 1;
+    *reg = (*reg << 1) | in_bit;
+    return out_bit;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_eq_reset(v34_rx_state_t *s)
+{
+    cvec_zerof(s->pri_eq_coeff, V34_PRI_EQ_LEN);
+    s->pri_eq_coeff[V34_PRI_EQ_PRE_LEN] = complex_setf(1.0f, 0.0f);
+    cvec_zerof(s->pri_eq_buf, V34_PRI_EQ_BUF_MASK + 1);
+    s->pri_eq_step = 0;
+    s->pri_eq_delta = 0.0f;
+}
+/*- End of function --------------------------------------------------------*/
+
+static complexf_t pri_eq_get(v34_rx_state_t *s)
+{
+    int i;
+    int p;
+    complexf_t z;
+    complexf_t z1;
+
+    z = complex_setf(0.0f, 0.0f);
+    p = s->pri_eq_step - 1;
+    for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
+    {
+        z1 = complex_mulf(&s->pri_eq_coeff[i], &s->pri_eq_buf[(p - i) & V34_PRI_EQ_BUF_MASK]);
+        z = complex_addf(&z, &z1);
+    }
+    /*endfor*/
+    return z;
+}
+/*- End of function --------------------------------------------------------*/
+
+static float pri_eq_tune(v34_rx_state_t *s, const complexf_t *z, const complexf_t *target)
+{
+    int i;
+    int p;
+    complexf_t ez;
+    complexf_t z1;
+    float err;
+
+    ez = complex_subf(target, z);
+    err = ez.re*ez.re + ez.im*ez.im;
+    ez.re *= s->pri_eq_delta;
+    ez.im *= s->pri_eq_delta;
+    p = s->pri_eq_step - 1;
+    for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
+    {
+        z1 = complex_conjf(&s->pri_eq_buf[(p - i) & V34_PRI_EQ_BUF_MASK]);
+        z1 = complex_mulf(&ez, &z1);
+        s->pri_eq_coeff[i] = complex_addf(&s->pri_eq_coeff[i], &z1);
+    }
+    /*endfor*/
+    return err;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_ls_reset(v34_rx_state_t *s)
+{
+    memset(s->pri_ls_r, 0, sizeof(s->pri_ls_r));
+    memset(s->pri_ls_b, 0, sizeof(s->pri_ls_b));
+    s->pri_ls_d2 = 0.0f;
+    s->pri_ls_n = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_ls_accumulate(v34_rx_state_t *s, int sym)
+{
+    complexf_t x[V34_PRI_EQ_LEN];
+    complexf_t cx;
+    complexf_t target;
+    int i;
+    int j;
+    int p;
+
+    /* The equalizer output is y = sum(c[i]*x[i]), with x[i] the T/2 samples, newest first.
+       Minimising sum(|y - d|^2) gives R.c = b, with R = sum(conj(x).x^T) and b = sum(conj(x).d). */
+    p = s->pri_pp_sym_idx[sym];
+    for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
+        x[i] = (p - i >= 0)  ?  s->pri_pp_samples[p - i]  :  complex_setf(0.0f, 0.0f);
+    /*endfor*/
+    target = pri_pp_point(sym);
+    for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
+    {
+        cx = complex_conjf(&x[i]);
+        for (j = 0;  j < V34_PRI_EQ_LEN;  j++)
+        {
+            s->pri_ls_r[i][j].re += cx.re*x[j].re - cx.im*x[j].im;
+            s->pri_ls_r[i][j].im += cx.re*x[j].im + cx.im*x[j].re;
+        }
+        /*endfor*/
+        s->pri_ls_b[i].re += cx.re*target.re - cx.im*target.im;
+        s->pri_ls_b[i].im += cx.re*target.im + cx.im*target.re;
+    }
+    /*endfor*/
+    s->pri_ls_d2 += target.re*target.re + target.im*target.im;
+    s->pri_ls_n++;
+}
+/*- End of function --------------------------------------------------------*/
+
+static int pri_ls_solve(v34_rx_state_t *s)
+{
+    complexf_t a[V34_PRI_EQ_LEN][V34_PRI_EQ_LEN + 1];
+    complexf_t t;
+    complexf_t f;
+    float load;
+    float m;
+    float best;
+    int n;
+    int i;
+    int j;
+    int k;
+    int piv;
+
+    /* Solve R.c = b by Gaussian elimination with partial pivoting. A little diagonal
+       loading keeps things sane if the signal does not excite every tap. */
+    n = V34_PRI_EQ_LEN;
+    load = 0.0f;
+    for (i = 0;  i < n;  i++)
+        load += s->pri_ls_r[i][i].re;
+    /*endfor*/
+    load = 1.0e-4f*load/n + 1.0e-20f;
+    for (i = 0;  i < n;  i++)
+    {
+        for (j = 0;  j < n;  j++)
+            a[i][j] = s->pri_ls_r[i][j];
+        /*endfor*/
+        a[i][i].re += load;
+        a[i][n] = s->pri_ls_b[i];
+    }
+    /*endfor*/
+    for (k = 0;  k < n;  k++)
+    {
+        piv = k;
+        best = 0.0f;
+        for (i = k;  i < n;  i++)
+        {
+            m = a[i][k].re*a[i][k].re + a[i][k].im*a[i][k].im;
+            if (m > best)
+            {
+                best = m;
+                piv = i;
+            }
+            /*endif*/
+        }
+        /*endfor*/
+        if (best <= 0.0f)
+            return -1;
+        /*endif*/
+        if (piv != k)
+        {
+            for (j = k;  j <= n;  j++)
+            {
+                t = a[k][j];
+                a[k][j] = a[piv][j];
+                a[piv][j] = t;
+            }
+            /*endfor*/
+        }
+        /*endif*/
+        /* f = 1/a[k][k] */
+        f = complex_setf(a[k][k].re/best, -a[k][k].im/best);
+        for (i = k + 1;  i < n;  i++)
+        {
+            t = complex_mulf(&a[i][k], &f);
+            for (j = k;  j <= n;  j++)
+            {
+                a[i][j].re -= t.re*a[k][j].re - t.im*a[k][j].im;
+                a[i][j].im -= t.re*a[k][j].im + t.im*a[k][j].re;
+            }
+            /*endfor*/
+        }
+        /*endfor*/
+    }
+    /*endfor*/
+    for (i = n - 1;  i >= 0;  i--)
+    {
+        t = a[i][n];
+        for (j = i + 1;  j < n;  j++)
+        {
+            t.re -= a[i][j].re*s->pri_eq_coeff[j].re - a[i][j].im*s->pri_eq_coeff[j].im;
+            t.im -= a[i][j].re*s->pri_eq_coeff[j].im + a[i][j].im*s->pri_eq_coeff[j].re;
+        }
+        /*endfor*/
+        m = a[i][i].re*a[i][i].re + a[i][i].im*a[i][i].im;
+        f = complex_setf(a[i][i].re/m, -a[i][i].im/m);
+        s->pri_eq_coeff[i] = complex_mulf(&t, &f);
+    }
+    /*endfor*/
+    return 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_track_carrier(v34_rx_state_t *s, const complexf_t *z, const complexf_t *target)
+{
+    float error;
+
+    /* The imaginary part of z*conj(target) is proportional to the phase error, for small errors */
+    error = z->im*target->re - z->re*target->im;
+    s->v34_carrier_phase_rate += (int32_t) (s->carrier_track_i*error);
+    s->carrier_phase += (int32_t) (s->carrier_track_p*error);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_set_stage(v34_rx_state_t *s, int stage)
+{
+    s->pri_cand_n = 0;
+    span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel phase %d: %s -> %s\n", s->pri_phase, pri_stage_to_str(s->pri_stage), pri_stage_to_str(stage));
+    s->pri_stage = stage;
+    s->pri_count = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_restart_s_search(v34_rx_state_t *s)
+{
+    int i;
+
+    for (i = 0;  i < 2;  i++)
+    {
+        cvec_zerof(s->pri_hist[i], V34_PRI_HISTORY);
+        s->pri_hist_ptr[i] = 0;
+        s->pri_s_metric[i] = 0.0f;
+        s->pri_s_count[i] = 0;
+    }
+    /*endfor*/
+    s->pri_quiet_count = 0;
+    pri_set_stage(s, V34_PRI_RX_WAIT_S);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_mp_bit(v34_rx_state_t *s, int bit)
+{
+    int i;
+    int len;
+    uint16_t crc;
+    uint8_t buf[25];
+
+    if (s->pri_mp_bit_count == 0)
+    {
+        /* Hunt for the frame sync (17 ones) and the following start bit */
+        if (bit == 0  &&  s->pri_ones_run >= 17)
+        {
+            for (i = 0;  i < 17;  i++)
+                s->pri_mp_bits[i] = 1;
+            /*endfor*/
+            s->pri_mp_bits[17] = 0;
+            s->pri_mp_bit_count = 18;
+            s->pri_mp_len = 0;
+        }
+        /*endif*/
+        return;
+    }
+    /*endif*/
+    s->pri_mp_bits[s->pri_mp_bit_count++] = (uint8_t) bit;
+    if (s->pri_mp_bit_count == 19)
+    {
+        /* We now have the type bit, so we know the length (to the end of the CRC) */
+        s->pri_mp_len = (s->pri_mp_bits[18])  ?  187  :  85;
+        return;
+    }
+    /*endif*/
+    if (s->pri_mp_len == 0  ||  s->pri_mp_bit_count < s->pri_mp_len)
         return;
     /*endif*/
-    pri_symbol_sync(s);
-
-    s->last_sample = *sample;
-
-#if 0
-    z = equalizer_get(s);
-
-    switch (s->training_stage)
+    /* Check the start bits, then the CRC. The CRC covers everything except the frame
+       sync, start bits and fill bits, so it covers each 16 bit block after a start bit. */
+    len = s->pri_mp_len - 16;
+    crc = 0xFFFF;
+    for (i = 17;  i < len;  i += 17)
     {
-    case TRAINING_TX_STAGE_NORMAL_OPERATION_V34:
-        /* Normal operation. */
-        constellation_state = decode_baud(s, &z);
-        target = &s->constellation[constellation_state];
+        if (s->pri_mp_bits[i] != 0)
+        {
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - MP start bit %d is not zero\n", i);
+            s->pri_mp_bit_count = 0;
+            return;
+        }
+        /*endif*/
+    }
+    /*endfor*/
+    for (i = 18;  i < len;  i++)
+    {
+        if ((i % 17) == 0)
+            continue;
+        /*endif*/
+        crc = crc_itu16_bits(s->pri_mp_bits[i], 1, crc);
+    }
+    /*endfor*/
+    for (i = len;  i < s->pri_mp_len;  i++)
+        crc = crc_itu16_bits(s->pri_mp_bits[i], 1, crc);
+    /*endfor*/
+    span_log(s->logging, SPAN_LOG_FLOW, "Rx - MP type %d, CRC result 0x%x\n", s->pri_mp_bits[18], crc);
+    if (crc == 0)
+    {
+        memset(buf, 0, sizeof(buf));
+        for (i = 18;  i < s->pri_mp_len;  i++)
+        {
+            if (s->pri_mp_bits[i])
+                buf[(i - 18) >> 3] |= (1 << ((i - 18) & 7));
+            /*endif*/
+        }
+        /*endfor*/
+        process_rx_mp(s, &s->mp, buf);
+        s->pri_events |= V34_PRI_EVENT_MP;
+        if (s->mp.mp_acknowledged)
+            s->pri_events |= V34_PRI_EVENT_MP_DASHED;
+        /*endif*/
+    }
+    /*endif*/
+    s->pri_mp_bit_count = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_diff_bit(v34_rx_state_t *s, int bit)
+{
+    uint16_t pattern;
+
+    s->pri_bit_history = (s->pri_bit_history << 1) | bit;
+    if (bit)
+        s->pri_ones_run++;
+    /*endif*/
+    pattern = s->pri_bit_history & 0xFFFF;
+    if (s->pri_phase == 3)
+    {
+        /* Table 18 and 19/V.34. The left-most bit is first in time. */
+        if (pattern == 0x0991  ||  pattern == 0x0D91)
+        {
+            if (!(s->pri_events & V34_PRI_EVENT_J))
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - J received (%d point TRN requested)\n", (pattern == 0x0991)  ?  4  :  16);
+            /*endif*/
+            s->pri_events |= V34_PRI_EVENT_J;
+            /* This tells us the constellation we must use for TRN, MP and E in phase 4 */
+            s->pri_j16 = (pattern == 0x0D91);
+            if (s->calling_party)
+            {
+                /* The answer modem will continue sending J until it sees our S to S-bar
+                   transition. Then it goes quiet, and starts phase 4 with S and S-bar
+                   (V.34/11.3.1.2.4 and 11.4.1.2.1). Look for that S now, rather than
+                   relying on detecting the silence, which noise may hide. */
+                s->pri_phase = 4;
+                s->pri_events &= ~V34_PRI_EVENT_S_BAR;
+                pri_restart_s_search(s);
+            }
+            /*endif*/
+        }
+        else if (pattern == 0xF991  &&  (s->pri_events & V34_PRI_EVENT_J))
+        {
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - J' received\n");
+            s->pri_events |= V34_PRI_EVENT_J_DASHED;
+            /* TRN follows immediately, with the scrambler reset to zero */
+            s->pri_phase = 4;
+            s->pri_trn16 = s->pri_request_trn16;
+            s->scramble_reg = 0;
+            pri_set_stage(s, V34_PRI_RX_TRN);
+            s->pri_trn_bits = 0;
+            s->pri_trn_errors = 0;
+        }
+        /*endif*/
+    }
+    else
+    {
+        pri_mp_bit(s, bit);
+        if (s->pri_ones_run >= 20  &&  (s->pri_events & V34_PRI_EVENT_MP)  &&  !(s->pri_events & V34_PRI_EVENT_E))
+        {
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - E received\n");
+            s->pri_events |= V34_PRI_EVENT_E;
+        }
+        /*endif*/
+    }
+    /*endif*/
+    if (!bit)
+        s->pri_ones_run = 0;
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_s_search(v34_rx_state_t *s, int half, const complexf_t *z)
+{
+    complexf_t p1;
+    complexf_t p2;
+    complexf_t d1;
+    complexf_t d2;
+    complexf_t r;
+    complexf_t t;
+    complexf_t zz;
+    float m1;
+    float m2;
+    float inst;
+    float e;
+    int ptr;
+    int i;
+    int n;
+
+    ptr = s->pri_hist_ptr[half];
+    p1 = s->pri_hist[half][(ptr - 1) & (V34_PRI_HISTORY - 1)];
+    p2 = s->pri_hist[half][(ptr - 2) & (V34_PRI_HISTORY - 1)];
+    s->pri_hist[half][ptr] = *z;
+    s->pri_hist_ptr[half] = (ptr + 1) & (V34_PRI_HISTORY - 1);
+    d1 = pri_mul_conj(z, &p1);
+    d2 = pri_mul_conj(z, &p2);
+    m1 = sqrtf((z->re*z->re + z->im*z->im)*(p1.re*p1.re + p1.im*p1.im)) + 1.0e-20f;
+    m2 = sqrtf((z->re*z->re + z->im*z->im)*(p2.re*p2.re + p2.im*p2.im)) + 1.0e-20f;
+    if (s->pri_stage == V34_PRI_RX_WAIT_S)
+    {
+        /* For S, successive symbols differ by +-90 degrees, and alternate symbols are the same */
+        inst = fabsf(d1.im)/m1;
+        if (d2.re/m2 < inst)
+            inst = d2.re/m2;
+        /*endif*/
+        s->pri_s_metric[half] += (inst - s->pri_s_metric[half])*0.1f;
+        if (s->signal_present  &&  s->pri_s_metric[half] > 0.8f)
+        {
+            if (++s->pri_s_count[half] >= PRI_S_DETECT_SYMBOLS
+                &&
+                s->pri_s_metric[half] >= s->pri_s_metric[half ^ 1])
+            {
+                s->pri_sym_half = half;
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - S detected (half %d, metrics %.3f %.3f)\n", half, s->pri_s_metric[0], s->pri_s_metric[1]);
+                pri_set_stage(s, V34_PRI_RX_S);
+            }
+            /*endif*/
+        }
+        else
+        {
+            s->pri_s_count[half] = 0;
+        }
+        /*endif*/
+        return;
+    }
+    /*endif*/
+    /* We are in S, looking for the S to S-bar transition, which shows as two
+       consecutive symbols reversed with respect to the ones two symbols earlier. */
+    if (half != s->pri_sym_half)
+        return;
+    /*endif*/
+    if (++s->pri_count > 2000)
+    {
+        span_log(s->logging, SPAN_LOG_FLOW, "Rx - S-bar not found\n");
+        pri_restart_s_search(s);
+        return;
+    }
+    /*endif*/
+    if (d2.re/m2 < -0.5f)
+    {
+        if (++s->pri_s_count[half] < 2)
+            return;
+        /*endif*/
+        /* This is the second symbol of S-bar. Use the recent history, whose content we
+           now know exactly, to correct the gain and phase of the equalizer. */
+        r = complex_setf(0.0f, 0.0f);
+        e = 0.0f;
+        n = 24;
+        for (i = 0;  i < n;  i++)
+        {
+            /* i = 0 is the current symbol, which is S-bar symbol 1 */
+            zz = s->pri_hist[half][(s->pri_hist_ptr[half] - 1 - i) & (V34_PRI_HISTORY - 1)];
+            if (i <= 1)
+                t = pri_s_point(1 - i, true);
+            else
+                t = pri_s_point(1 - i, false);
+            /*endif*/
+            d1 = pri_mul_conj(&zz, &t);
+            r = complex_addf(&r, &d1);
+            e += 1.0f;
+        }
+        /*endfor*/
+        r.re /= e;
+        r.im /= e;
+        /* Scale the equalizer by 1/r */
+        e = r.re*r.re + r.im*r.im;
+        if (e > 0.0f)
+        {
+            t = complex_setf(r.re/e, -r.im/e);
+            for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
+                s->pri_eq_coeff[i] = complex_mulf(&s->pri_eq_coeff[i], &t);
+            /*endfor*/
+            /* Normalised LMS step, for the power at the equalizer input */
+            s->pri_eq_delta = PRI_EQ_DELTA/(V34_PRI_EQ_LEN*s->pri_in_power + 1.0e-20f);
+        }
+        /*endif*/
+        span_log(s->logging, SPAN_LOG_FLOW, "Rx - S to S-bar transition (gain %.4f, phase %.1f deg)\n", sqrtf(e), atan2f(r.im, r.re)*180.0f/(float) M_PI);
+        s->pri_events |= V34_PRI_EVENT_S_BAR;
+        s->pri_pp_sample_count = 0;
+        s->pri_pp_extra = 0;
+        pri_set_stage(s, V34_PRI_RX_S_BAR);
+        s->pri_count = 2;
+        s->pri_mse = 0.0f;
+        s->pri_mse_count = 0;
+        return;
+    }
+    /*endif*/
+    s->pri_s_count[half] = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_pp_train(v34_rx_state_t *s)
+{
+    complexf_t best_coeff[V34_PRI_EQ_LEN];
+    complexf_t r_save[V34_PRI_EQ_LEN][V34_PRI_EQ_LEN];
+    float e2;
+    float best_e2;
+    int best_k;
+    int k;
+    int n;
+    int i;
+
+    /* PP is periodic, with period 48. Find the least squares equalizer for each of the
+       48 possible alignments of the sequence with our symbol count, and keep the best.
+       This protects against an S to S-bar transition detected a few symbols out. Only
+       the middle of PP is used, so a misalignment does not pull in other signals. */
+    pri_ls_reset(s);
+    for (n = 48;  n < 240;  n++)
+        pri_ls_accumulate(s, n);
+    /*endfor*/
+    memcpy(r_save, s->pri_ls_r, sizeof(r_save));
+    best_e2 = 1.0e30f;
+    best_k = 0;
+    for (k = 0;  k < 48;  k++)
+    {
+        /* R does not depend on the alignment. Only b does. */
+        memset(s->pri_ls_b, 0, sizeof(s->pri_ls_b));
+        for (n = 48;  n < 240;  n++)
+        {
+            complexf_t x;
+            complexf_t t;
+            int p;
+
+            p = s->pri_pp_sym_idx[n];
+            t = pri_pp_point(n + k);
+            for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
+            {
+                x = (p - i >= 0)  ?  s->pri_pp_samples[p - i]  :  complex_setf(0.0f, 0.0f);
+                s->pri_ls_b[i].re += x.re*t.re + x.im*t.im;
+                s->pri_ls_b[i].im += x.re*t.im - x.im*t.re;
+            }
+            /*endfor*/
+        }
+        /*endfor*/
+        memcpy(s->pri_ls_r, r_save, sizeof(r_save));
+        if (pri_ls_solve(s))
+            continue;
+        /*endif*/
+        /* At the optimum the residual is d2 - Re(b^H.c) */
+        e2 = s->pri_ls_d2;
+        for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
+            e2 -= s->pri_ls_b[i].re*s->pri_eq_coeff[i].re + s->pri_ls_b[i].im*s->pri_eq_coeff[i].im;
+        /*endfor*/
+        if (e2 < best_e2)
+        {
+            best_e2 = e2;
+            best_k = k;
+            memcpy(best_coeff, s->pri_eq_coeff, sizeof(best_coeff));
+        }
+        /*endif*/
+    }
+    /*endfor*/
+    memcpy(s->pri_eq_coeff, best_coeff, sizeof(best_coeff));
+    /* Our symbol n is PP symbol n + best_k. Take the alignment closest to what we expected. */
+    k = (best_k >= 24)  ?  best_k - 48  :  best_k;
+    s->pri_pp_extra = (k < 0)  ?  -k  :  0;
+    span_log(s->logging, SPAN_LOG_FLOW, "Rx - PP least squares equalizer, alignment %d, MSE %.2fdB\n", k, 10.0f*log10f(best_e2/s->pri_ls_n + 1.0e-10f));
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
+{
+    complexf_t target;
+    uint32_t bits;
+    int i;
+    int j;
+    int k;
+    int n;
+    int nb;
+    int ii;
+    int bit;
+    int pq;
+    int q;
+    int dq;
+    float err;
+
+#if defined(V34_DEBUG)
+    /* Symbol dump for analysis of real recordings */
+    if (getenv("V34_DUMP_SYMBOLS"))
+        span_log(s->logging, SPAN_LOG_DEBUG_3, "SYM %d %d %f %f\n", s->pri_stage, s->pri_count, z->re, z->im);
+    /*endif*/
+#endif
+    switch (s->pri_stage)
+    {
+    case V34_PRI_RX_S_BAR:
+        target = pri_s_point(s->pri_count, true);
+        err = pri_eq_tune(s, z, &target);
+        pri_track_carrier(s, z, &target);
+        if (++s->pri_count >= 16)
+        {
+            /* In phase 4 TRN, MP and E use the constellation size we asked for in our J */
+            s->pri_trn16 = (s->pri_phase == 4)  ?  s->pri_request_trn16  :  false;
+            if (s->pri_phase == 3)
+            {
+                pri_set_stage(s, V34_PRI_RX_PP);
+            }
+            else
+            {
+                s->scramble_reg = 0;
+                s->pri_trn_bits = 0;
+                s->pri_trn_errors = 0;
+                pri_set_stage(s, V34_PRI_RX_TRN);
+            }
+            /*endif*/
+            s->pri_mse = 0.0f;
+            s->pri_mse_count = 0;
+        }
+        /*endif*/
         break;
-    default:
-        /* We failed to train! */
-        /* Park here until the carrier drops. */
-        target = &z;
+    case V34_PRI_RX_PP:
+        if (s->pri_count < 288)
+            s->pri_pp_sym_idx[s->pri_count] = s->pri_pp_sample_count - 1;
+        /*endif*/
+        target = pri_pp_point(s->pri_count);
+        err = target.re - z->re;
+        err = err*err + (target.im - z->im)*(target.im - z->im);
+        if (s->pri_count >= 240  &&  s->pri_count < 288)
+        {
+            s->pri_mse += err;
+            s->pri_mse_count++;
+        }
+        /*endif*/
+        if (++s->pri_count == 288)
+        {
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - PP done, MSE over last 48 symbols before training %.2fdB\n", 10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f));
+            pri_pp_train(s);
+        }
+        /*endif*/
+        if (s->pri_count >= 288 + s->pri_pp_extra)
+        {
+            s->scramble_reg = 0;
+            s->pri_trn_bits = 0;
+            s->pri_trn_errors = 0;
+            s->pri_mse = 0.0f;
+            s->pri_mse_count = 0;
+            pri_set_stage(s, V34_PRI_RX_TRN);
+        }
+        /*endif*/
+        break;
+    case V34_PRI_RX_TRN:
+        target = pri_decide(s, z, &q, &pq);
+        err = pri_eq_tune(s, z, &target);
+        pri_track_carrier(s, z, &target);
+        s->pri_mse += err;
+        s->pri_mse_count++;
+        nb = (s->pri_trn16)  ?  4  :  2;
+        dq = (q - s->pri_last_quadrant) & 3;
+        s->pri_last_quadrant = q;
+        /* The end of TRN is followed by differentially encoded J (phase 3) or MP (phase 4),
+           with the scrambler continuing. We cannot tell from one symbol where TRN ends, so
+           each symbol starts candidates which assume the differential data starts there.
+           A candidate survives while its descrambled bits match the expected start of J
+           (Table 18/V.34) or the frame sync of MP (17 ones and a zero start bit). */
+        if (s->pri_count >= PRI_TRN_MIN_SYMBOLS  &&  s->pri_cand_n <= V34_PRI_CANDIDATES - 4)
+        {
+            /* Real modems do not all agree on the reference for differentially encoding
+               the first symbol after TRN (V.34/10.1.3.3 says it is the final TRN symbol),
+               so try all 4 references for the first symbol. */
+            for (j = 0;  j < 4;  j++)
+            {
+                i = s->pri_cand_n++;
+                s->pri_cand_reg[i] = s->scramble_reg;
+                s->pri_cand_count[i] = 0;
+                s->pri_cand_mask[i] = (s->pri_phase == 3)  ?  0x3  :  0x4;
+                s->pri_cand_errors[i] = s->pri_trn_errors;
+                s->pri_cand_ref[i] = j;
+                s->pri_cand_bits[i] = 0;
+            }
+            /*endfor*/
+        }
+        /*endif*/
+        for (i = 0;  i < s->pri_cand_n;  )
+        {
+            ii = (s->pri_cand_count[i] == 0)  ?  ((dq - s->pri_cand_ref[i]) & 3)  :  dq;
+            ii |= (pq << 2);
+            n = nb*s->pri_cand_count[i];
+            for (k = 0;  k < nb;  k++)
+            {
+                bit = pri_descramble(s, &s->pri_cand_reg[i], (ii >> k) & 1);
+                if (n + k < 32)
+                    s->pri_cand_bits[i] |= ((uint32_t) bit << (n + k));
+                /*endif*/
+                /* J is sent repeatedly, so we can insist on two complete copies */
+                if (((0x8990 >> ((n + k) & 0xF)) & 1) != bit)
+                    s->pri_cand_mask[i] &= ~0x1;
+                /*endif*/
+                if (((0x89B0 >> ((n + k) & 0xF)) & 1) != bit)
+                    s->pri_cand_mask[i] &= ~0x2;
+                /*endif*/
+                if ((n + k < 17  &&  !bit)  ||  (n + k == 17  &&  bit))
+                    s->pri_cand_mask[i] &= ~0x4;
+                /*endif*/
+            }
+            /*endfor*/
+            if (s->pri_cand_mask[i] == 0)
+            {
+                /* This candidate is dead */
+                s->pri_cand_n--;
+                s->pri_cand_reg[i] = s->pri_cand_reg[s->pri_cand_n];
+                s->pri_cand_count[i] = s->pri_cand_count[s->pri_cand_n];
+                s->pri_cand_mask[i] = s->pri_cand_mask[s->pri_cand_n];
+                s->pri_cand_errors[i] = s->pri_cand_errors[s->pri_cand_n];
+                s->pri_cand_ref[i] = s->pri_cand_ref[s->pri_cand_n];
+                s->pri_cand_bits[i] = s->pri_cand_bits[s->pri_cand_n];
+                continue;
+            }
+            /*endif*/
+            n = nb*(++s->pri_cand_count[i]);
+            if (((s->pri_cand_mask[i] & 0x4)  &&  n >= 18)  ||  n >= 32)
+            {
+                /* Enough bits match, so TRN ended where this candidate started */
+                span_log(s->logging, SPAN_LOG_FLOW,
+                         "Rx - TRN ends after %d symbols, %d/%d bit errors, MSE %.2fdB (first symbol reference offset %d)\n",
+                         s->pri_count + 1 - s->pri_cand_count[i],
+                         s->pri_cand_errors[i],
+                         s->pri_trn_bits - nb*(s->pri_cand_count[i] - 1),
+                         10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f),
+                         s->pri_cand_ref[i]);
+                s->scramble_reg = s->pri_cand_reg[i];
+                s->pri_bit_history = 0xFFFFFFFF;
+                s->pri_ones_run = 0;
+                s->pri_mp_bit_count = 0;
+                bits = s->pri_cand_bits[i];
+                pri_set_stage(s, V34_PRI_RX_DIFF);
+                s->pri_count = n/nb;
+                for (k = 0;  k < n  &&  k < 32;  k++)
+                    pri_diff_bit(s, (bits >> k) & 1);
+                /*endfor*/
+                return;
+            }
+            /*endif*/
+            i++;
+        }
+        /*endfor*/
+        ii = q | (pq << 2);
+        for (k = 0;  k < nb;  k++)
+        {
+            bit = pri_descramble(s, &s->scramble_reg, (ii >> k) & 1);
+            /* The descrambler needs 23 bits to synchronise if TRN started before we expected */
+            if (s->pri_count >= 12)
+            {
+                s->pri_trn_bits++;
+                s->pri_trn_errors += !bit;
+            }
+            /*endif*/
+        }
+        /*endfor*/
+        s->pri_count++;
+        break;
+    case V34_PRI_RX_DIFF:
+        target = pri_decide(s, z, &q, &pq);
+        pri_eq_tune(s, z, &target);
+        pri_track_carrier(s, z, &target);
+        nb = (s->pri_trn16)  ?  4  :  2;
+        dq = (q - s->pri_last_quadrant) & 3;
+        s->pri_last_quadrant = q;
+        s->pri_count++;
+        ii = dq | (pq << 2);
+        for (k = 0;  k < nb  &&  s->pri_stage == V34_PRI_RX_DIFF;  k++)
+            pri_diff_bit(s, pri_descramble(s, &s->scramble_reg, (ii >> k) & 1));
+        /*endfor*/
         break;
     }
     /*endswitch*/
-    if (s->qam_report)
-        s->qam_report(s->qam_user_data, &z, target, constellation_state);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void process_primary_half_baud(v34_rx_state_t *s, const complexf_t *sample)
+{
+    complexf_t z;
+    float p;
+
+    s->pri_eq_buf[s->pri_eq_step] = *sample;
+    s->pri_eq_step = (s->pri_eq_step + 1) & V34_PRI_EQ_BUF_MASK;
+    s->pri_half ^= 1;
+    if (s->pri_stage == V34_PRI_RX_S_BAR  ||  s->pri_stage == V34_PRI_RX_PP)
+    {
+        if (s->pri_pp_sample_count < (int) (sizeof(s->pri_pp_samples)/sizeof(s->pri_pp_samples[0])))
+            s->pri_pp_samples[s->pri_pp_sample_count++] = *sample;
+        /*endif*/
+    }
     /*endif*/
-#endif
+    if (s->pri_stage == V34_PRI_RX_IDLE)
+        return;
+    /*endif*/
+    if (s->pri_stage == V34_PRI_RX_WAIT_S  ||  s->pri_stage == V34_PRI_RX_S)
+    {
+        p = sample->re*sample->re + sample->im*sample->im;
+        if (s->pri_stage == V34_PRI_RX_WAIT_S)
+            s->pri_in_power += (p - s->pri_in_power)*0.02f;
+        /*endif*/
+        z = pri_eq_get(s);
+        pri_s_search(s, s->pri_half, &z);
+        return;
+    }
+    /*endif*/
+    if (s->pri_half != s->pri_sym_half)
+        return;
+    /*endif*/
+    z = pri_eq_get(s);
+    if (s->qam_report)
+        s->qam_report(s->qam_user_data, &z, &z, s->pri_stage);
+    /*endif*/
+    pri_symbol(s, &z);
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2359,126 +3287,103 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
 {
     int i;
     int step;
-#if defined(SPANDSP_USE_FIXED_POINT)
-    complexi16_t z;
-    complexi16_t zz;
-    complexi16_t sample;
-#else
+    int32_t power;
     complexf_t z;
     complexf_t zz;
     complexf_t sample;
-#endif
     float ii;
     float qq;
-    float v;
-    /* The following lead to integer values for the rx increments per symbol, for each of the 6 baud rates */
-    static const int steps_per_baud[6] =
-    {
-        192*8000/2400,
-        192*8000*7/(2400*8),
-        189*8000*6/(2400*7),
-        192*8000*4/(2400*5),
-        192*8000*3/(2400*4),
-        192*8000*7/(2400*10)
-    };
 
-    s->baud_rate = 5;
-    s->shaper_re = v34_rx_shapers_re[s->baud_rate][s->high_carrier];
-    s->shaper_im = v34_rx_shapers_im[s->baud_rate][s->high_carrier];
-    s->shaper_sets = steps_per_baud[s->baud_rate];
-    s->v34_carrier_phase_rate = dds_phase_ratef(carrier_frequency(s->baud_rate, 0));
-printf("XYX0 %d\n", len);
     for (i = 0;  i < len;  i++)
     {
+        power = power_meter_update(&s->power, amp[i]);
+        if (s->signal_present)
+        {
+            if (power < s->carrier_off_power)
+            {
+                s->signal_present = false;
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel signal down (%s)\n", pri_stage_to_str(s->pri_stage));
+                if (s->pri_stage != V34_PRI_RX_WAIT_S  &&  s->pri_stage != V34_PRI_RX_IDLE)
+                {
+                    s->pri_events |= V34_PRI_EVENT_SIGNAL_LOST;
+                }
+                /*endif*/
+            }
+            /*endif*/
+        }
+        else
+        {
+            if (power > s->carrier_on_power)
+            {
+                s->signal_present = true;
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel signal up (%s)\n", pri_stage_to_str(s->pri_stage));
+            }
+            /*endif*/
+        }
+        /*endif*/
         s->rrc_filter[s->rrc_filter_step] = amp[i];
         if (++s->rrc_filter_step >= V34_RX_FILTER_STEPS)
             s->rrc_filter_step = 0;
         /*endif*/
-        //if ((power = signal_detect(s, amp[i])) == 0)
-        //    continue;
-        ///*endif*/
-        //if (s->training_stage == TRAINING_STAGE_PARKED)
-        //    continue;
-        ///*endif*/
-        /* Only spend effort processing this data if the modem is not parked, after training failure. */
-        s->eq_put_step -= V34_RX_PULSESHAPER_COEFF_SETS;
-        step = -s->eq_put_step;
-        if (step > V34_RX_PULSESHAPER_COEFF_SETS - 1)
-            step = V34_RX_PULSESHAPER_COEFF_SETS - 1;
-        /*endif*/
-        while (step < 0)
-            step += V34_RX_PULSESHAPER_COEFF_SETS;
-        /*endwhile*/
-#if defined(SPANDSP_USE_FIXED_POINT)
-        ii = vec_circular_dot_prodi16(s->rrc_filter, (*s->shaper_re)[step], V34_RX_FILTER_STEPS, s->rrc_filter_step);
-#else
-        ii = vec_circular_dot_prodf(s->rrc_filter, (*s->shaper_re)[step], V34_RX_FILTER_STEPS, s->rrc_filter_step);
-#endif
-#if defined(SPANDSP_USE_FIXED_POINT)
-        //sample.re = (ii*(int32_t) s->agc_scaling) >> 15;
-        sample.re = ii*s->agc_scaling;
-#else
-        sample.re = ii*s->agc_scaling;
-#endif
-        /* Symbol timing synchronisation band edge filters */
-        /* Low Nyquist band edge filter */
-        v = s->pri_ted.symbol_sync_low[0]*s->pri_ted.low_band_edge_coeff[0] + s->pri_ted.symbol_sync_low[1]*s->pri_ted.low_band_edge_coeff[1] + sample.re;
-        s->pri_ted.symbol_sync_low[1] = s->pri_ted.symbol_sync_low[0];
-        s->pri_ted.symbol_sync_low[0] = v;
-        /* High Nyquist band edge filter */
-        v = s->pri_ted.symbol_sync_high[0]*s->pri_ted.high_band_edge_coeff[0] + s->pri_ted.symbol_sync_high[1]*s->pri_ted.high_band_edge_coeff[1] + sample.re;
-        s->pri_ted.symbol_sync_high[1] = s->pri_ted.symbol_sync_high[0];
-        s->pri_ted.symbol_sync_high[0] = v;
-
-        /* Put things into the equalization buffer at T/2 rate. The symbol synchcronisation
-           will fiddle the step to align this with the symbols. */
-        if (s->eq_put_step <= 0)
+        s->pri_put_step -= PRI_STEP_UNITS;
+        if (s->pri_put_step <= 0)
         {
-            /* Only AGC until we have locked down the setting. */
-#if defined(SPANDSP_USE_FIXED_POINT)
-            //if (s->agc_scaling_save == 0)
-            //    s->agc_scaling = saturate16(((int32_t) (1024.0f*FP_SCALE(2.17f)))/fixed_sqrt32(power));
-            ///*endif*/
-#else
-            //if (s->agc_scaling_save == 0.0f)
-            //    s->agc_scaling = (FP_SCALE(2.17f)/RX_PULSESHAPER_GAIN)/fixed_sqrt32(power);
-            ///*endif*/
-#endif
-            s->eq_put_step += s->shaper_sets;
-#if defined(SPANDSP_USE_FIXED_POINT)
-            qq = vec_circular_dot_prodi16(s->rrc_filter, (*s->shaper_im)[step], V34_RX_FILTER_STEPS, s->rrc_filter_step);
-#else
+            step = (-s->pri_put_step)/7;
+            if (step > V34_RX_PULSESHAPER_COEFF_SETS - 1)
+                step = V34_RX_PULSESHAPER_COEFF_SETS - 1;
+            /*endif*/
+            ii = vec_circular_dot_prodf(s->rrc_filter, (*s->shaper_re)[step], V34_RX_FILTER_STEPS, s->rrc_filter_step);
             qq = vec_circular_dot_prodf(s->rrc_filter, (*s->shaper_im)[step], V34_RX_FILTER_STEPS, s->rrc_filter_step);
-#endif
-#if defined(SPANDSP_USE_FIXED_POINT)
-            //sample.im = (qq*(int32_t) s->agc_scaling) >> 15;
+            sample.re = ii*s->agc_scaling;
             sample.im = qq*s->agc_scaling;
-            z = dds_lookup_complexi16(s->carrier_phase);
-#else
-            sample.im = qq*s->agc_scaling;
+            /* Shift to baseband */
             z = dds_lookup_complexf(s->carrier_phase);
-#endif
             zz.re = sample.re*z.re - sample.im*z.im;
             zz.im = -sample.re*z.im - sample.im*z.re;
+            s->pri_put_step += s->pri_half_baud_step;
             process_primary_half_baud(s, &zz);
-
-            //angle = arctan2(zz.im, zz.re);
-            printf("XYX1 %10.5f %10.5f\n", atan2(zz.re, zz.im), sqrt(zz.re*zz.re + zz.im*zz.im));
-            printf("XYX2 %10.5f %10.5f\n", zz.re, zz.im);
         }
         /*endif*/
-#if defined(SPANDSP_USE_FIXED_POINT)
-        dds_advance(&s->carrier_phase, s->v34_carrier_phase_rate);
-#else
         dds_advancef(&s->carrier_phase, s->v34_carrier_phase_rate);
-#endif
     }
     /*endfor*/
     return 0;
 }
 /*- End of function --------------------------------------------------------*/
 
-/* Keep this global until the modem is VERY well tested */
+void v34_rx_primary_channel_start(v34_rx_state_t *s, int baud_rate, int high_carrier)
+{
+    s->baud_rate = baud_rate;
+    s->high_carrier = high_carrier;
+    s->shaper_re = v34_rx_shapers_re[baud_rate][high_carrier];
+    s->shaper_im = v34_rx_shapers_im[baud_rate][high_carrier];
+    s->pri_half_baud_step = pri_half_baud_steps[baud_rate];
+    s->pri_put_step = s->pri_half_baud_step;
+    s->v34_carrier_phase_rate = dds_phase_ratef(carrier_frequency(baud_rate, high_carrier));
+    s->carrier_phase = 0;
+    s->carrier_track_i = 100000.0f;
+    s->carrier_track_p = 10000000.0f;
+    s->pri_phase = 3;
+    s->pri_events = 0;
+    s->pri_trn16 = false;
+    s->pri_j16 = false;
+    /* We always ask for 4 point TRN in our J */
+    s->pri_request_trn16 = false;
+    s->pri_eq_delta_save = 0.0f;
+    s->pri_in_power = 0.0f;
+    s->pri_half = 0;
+    s->pri_last_quadrant = 0;
+    pri_eq_reset(s);
+    s->current_demodulator = V34_MODULATION_V34;
+    span_log(s->logging,
+             SPAN_LOG_FLOW,
+             "Rx - primary channel receiver started, %d baud, %.1fHz carrier\n",
+             baud_rate_parameters[baud_rate].baud_rate,
+             carrier_frequency(baud_rate, high_carrier));
+    pri_restart_s_search(s);
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16])
 {
     int i;
@@ -2609,6 +3514,13 @@ SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16])
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(void) v34_rx_force_primary_channel(v34_state_t *s, int baud_rate, int high_carrier, bool phase4_trn16)
+{
+    v34_rx_primary_channel_start(&s->rx, baud_rate, high_carrier);
+    s->rx.pri_request_trn16 = phase4_trn16;
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(int) v34_rx_fillin(v34_state_t *s, int len)
 {
     int i;
@@ -2634,10 +3546,13 @@ SPAN_DECLARE(int) v34_rx(v34_state_t *s, const int16_t amp[], int len)
     int leny;
     int lenx;
 
+    /* Each demodulator returns the number of samples it consumed, which is less than the
+       number offered if it switched to another demodulator part way through the block,
+       or 0 if it consumed everything. */
     leny = 0;
-    lenx = -1;
     do
     {
+        lenx = 0;
         switch (s->rx.current_demodulator)
         {
         case V34_MODULATION_V34:
@@ -2654,14 +3569,15 @@ SPAN_DECLARE(int) v34_rx(v34_state_t *s, const int16_t amp[], int len)
             break;
         }
         /*endswitch*/
+        if (lenx <= 0)
+            lenx = len - leny;
+        /*endif*/
         leny += lenx;
         /* Add step by step, so each segment is seen up to date */
         s->rx.sample_time += lenx;
     }
-    while (lenx > 0  &&  leny < len);
-    /* If there is any residue, this should be the end of operation of the modem,
-       so we don't really need to add that residue to the sample time. */
-    return leny;
+    while (leny < len);
+    return 0;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2783,6 +3699,9 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.scramble_reg = 0;
 
     s->rx.current_demodulator = V34_MODULATION_TONES;
+    s->rx.pri_stage = V34_PRI_RX_IDLE;
+    s->rx.pri_phase = 0;
+    s->rx.pri_events = 0;
     s->rx.viterbi.conv_decode_table = v34_conv16_decode_table;
 
     s->rx.v0_pattern = 0;

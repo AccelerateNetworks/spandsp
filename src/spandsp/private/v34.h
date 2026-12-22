@@ -130,6 +130,16 @@ enum v34_tx_stages_e
     V34_TX_STAGE_J_DASHED,
     /*! \brief MP is being transmitted */
     V34_TX_STAGE_MP,
+    /*! \brief Silence, while the call modem waits for J in phase 3 */
+    V34_TX_STAGE_WAIT_J,
+    /*! \brief Silence before S */
+    V34_TX_STAGE_PRE_S,
+    /*! \brief Silence, while the answer modem waits for J at the end of phase 3 */
+    V34_TX_STAGE_WAIT_PHASE4,
+    /*! \brief E is being transmitted */
+    V34_TX_STAGE_E,
+    /*! \brief Scrambled ones after E (until B1 and data mode exist) */
+    V34_TX_STAGE_POST_E,
 
     /*! \brief Half-duplex initial stages */
     V34_TX_STAGE_HDX_INITIAL_A,
@@ -177,6 +187,53 @@ enum v34_events_e
     V34_EVENT_L2_SEEN,
     V34_EVENT_S
 };
+
+/*! Bits in v34_rx_state_t.pri_events, set by the primary channel receiver during phases 3 and 4.
+    They are cumulative, so the transmitter cannot miss an event. */
+enum
+{
+    /*! The S to S-bar transition has been seen */
+    V34_PRI_EVENT_S_BAR = 0x01,
+    /*! A J sequence has been received */
+    V34_PRI_EVENT_J = 0x02,
+    /*! A J' sequence has been received */
+    V34_PRI_EVENT_J_DASHED = 0x04,
+    /*! An MP sequence has been received correctly */
+    V34_PRI_EVENT_MP = 0x08,
+    /*! An MP' sequence (MP with the acknowledge bit set) has been received correctly */
+    V34_PRI_EVENT_MP_DASHED = 0x10,
+    /*! An E sequence has been received */
+    V34_PRI_EVENT_E = 0x20,
+    /*! The signal has dropped after being present */
+    V34_PRI_EVENT_SIGNAL_LOST = 0x40
+};
+
+/*! Stages of the primary channel receiver during phases 3 and 4 */
+enum
+{
+    V34_PRI_RX_IDLE = 0,
+    /*! Looking for signal S */
+    V34_PRI_RX_WAIT_S,
+    /*! S seen, looking for the S to S-bar transition */
+    V34_PRI_RX_S,
+    /*! In S-bar */
+    V34_PRI_RX_S_BAR,
+    /*! In PP, training the equalizer from the known sequence */
+    V34_PRI_RX_PP,
+    /*! In TRN, refining the equalizer and checking the descrambled bits are all ones */
+    V34_PRI_RX_TRN,
+    /*! Receiving differentially encoded data (J, J', MP, MP', E) */
+    V34_PRI_RX_DIFF,
+    /*! Waiting for the far end to go quiet */
+    V34_PRI_RX_WAIT_QUIET
+};
+
+#define V34_PRI_EQ_PRE_LEN                  15
+#define V34_PRI_EQ_POST_LEN                 15
+#define V34_PRI_EQ_LEN                      (V34_PRI_EQ_PRE_LEN + 1 + V34_PRI_EQ_POST_LEN)
+#define V34_PRI_EQ_BUF_MASK                 63
+#define V34_PRI_HISTORY                     32
+#define V34_PRI_CANDIDATES                  32
 
 typedef struct
 {
@@ -440,6 +497,12 @@ typedef struct
     span_sample_timer_t sample_time;
 
     logging_state_t *logging;
+    /*! \brief The start-up phase (3 or 4) the primary channel transmitter is in */
+    int pri_phase;
+    /*! \brief A general purpose symbol or bit counter for the current primary channel sequence */
+    int seq_count;
+    /*! \brief True once an MP' has been sent completely */
+    bool mp_dashed_sent;
 } v34_tx_state_t;
 
 typedef struct
@@ -730,6 +793,85 @@ typedef struct
     span_sample_timer_t sample_time;
 
     span_sample_timer_t tone_ab_hop_time;
+
+    /* Primary channel receiver state for phases 3 and 4 */
+    /*! \brief The current stage of the primary channel receiver (V34_PRI_RX_xxx) */
+    int pri_stage;
+    /*! \brief Which start-up phase (3 or 4) the primary channel receiver is in */
+    int pri_phase;
+    /*! \brief Cumulative V34_PRI_EVENT_xxx bits */
+    int pri_events;
+    /*! \brief The position of the next T/2 sample, in 1/(V34_RX_PULSESHAPER_COEFF_SETS*7) sample units */
+    int pri_put_step;
+    /*! \brief The T/2 step, in the same units as pri_put_step */
+    int pri_half_baud_step;
+    /*! \brief Which half of the baud (0 or 1) is treated as the symbol centre */
+    int pri_sym_half;
+    int pri_half;
+    /*! \brief Equalizer coefficients */
+    complexf_t pri_eq_coeff[V34_PRI_EQ_LEN];
+    /*! \brief Equalizer delay line, at T/2 spacing */
+    complexf_t pri_eq_buf[V34_PRI_EQ_BUF_MASK + 1];
+    int pri_eq_step;
+    float pri_eq_delta;
+    /*! \brief The equalizer step size kept from phase 3, for phase 4 */
+    float pri_eq_delta_save;
+    /*! \brief Average power of the T/2 samples entering the equalizer */
+    float pri_in_power;
+    /*! \brief Recent equalizer outputs, for each half baud, used while searching for S */
+    complexf_t pri_hist[2][V34_PRI_HISTORY];
+    int pri_hist_ptr[2];
+    /*! \brief S pattern quality metric for each half baud */
+    float pri_s_metric[2];
+    int pri_s_count[2];
+    /*! \brief Symbol counter within the current stage */
+    int pri_count;
+    /*! \brief The last decided quadrant, for differential decoding */
+    int pri_last_quadrant;
+    /*! \brief Statistics for TRN */
+    int pri_trn_bits;
+    int pri_trn_errors;
+    float pri_mse;
+    int pri_mse_count;
+    /*! \brief The last 32 descrambled bits from the differential decoder */
+    uint32_t pri_bit_history;
+    int pri_ones_run;
+    /*! \brief MP receive buffer, one byte per bit */
+    uint8_t pri_mp_bits[200];
+    int pri_mp_bit_count;
+    int pri_mp_len;
+    /*! \brief The last MP received */
+    mp_t mp;
+    /*! \brief The high carrier selections from our INFO1c, indexed by symbol rate */
+    bool pri_high_carrier_table[6];
+    /*! \brief Least squares equalizer training accumulators, used during PP */
+    complexf_t pri_ls_r[V34_PRI_EQ_LEN][V34_PRI_EQ_LEN];
+    complexf_t pri_ls_b[V34_PRI_EQ_LEN];
+    float pri_ls_d2;
+    int pri_ls_n;
+    /*! \brief The T/2 samples received during PP, for finding the PP alignment */
+    complexf_t pri_pp_samples[2*288 + 2*V34_PRI_EQ_LEN + 8];
+    int pri_pp_sample_count;
+    /*! \brief The index in pri_pp_samples of the newest sample at each PP symbol */
+    int16_t pri_pp_sym_idx[288];
+    /*! \brief Extra PP symbols to skip, if PP turned out to start later than expected */
+    int pri_pp_extra;
+    /*! \brief Candidate starts for differential data at the end of TRN */
+    uint32_t pri_cand_reg[V34_PRI_CANDIDATES];
+    int pri_cand_count[V34_PRI_CANDIDATES];
+    int pri_cand_mask[V34_PRI_CANDIDATES];
+    int pri_cand_errors[V34_PRI_CANDIDATES];
+    int pri_cand_ref[V34_PRI_CANDIDATES];
+    uint32_t pri_cand_bits[V34_PRI_CANDIDATES];
+    /*! \brief True if the 16 point training constellation is being received */
+    bool pri_trn16;
+    /*! \brief True if the far end's J asked us to use the 16 point constellation in phase 4 */
+    bool pri_j16;
+    /*! \brief True if our J asked the far end for the 16 point constellation in phase 4 */
+    bool pri_request_trn16;
+    int pri_cand_n;
+    /*! \brief Count of quiet symbols, for detecting signal loss */
+    int pri_quiet_count;
 
     logging_state_t *logging;
 } v34_rx_state_t;
