@@ -324,6 +324,7 @@ static void infoh_baud_init(v34_state_t *s);
 static void s_not_s_baud_init(v34_state_t *s);
 static void pp_baud_init(v34_state_t *s);
 static void trn_baud_init(v34_state_t *s);
+static void b1_baud_init(v34_state_t *s);
 static void mp_or_mph_baud_init(v34_state_t *s);
 static void e_baud_init(v34_state_t *s);
 
@@ -1000,7 +1001,7 @@ static void parse_primary_channel_bitstream(v34_tx_state_t *s)
     }
     /*endif*/
     span_log(s->logging,
-             SPAN_LOG_FLOW,
+             SPAN_LOG_DEBUG_3,
              "Tx - Parsed %p %8X - %X %X %X %X - %2X %2X %2X %2X %2X %2X %2X %2X\n",
              s,
              s->r0,
@@ -1019,7 +1020,7 @@ static void parse_primary_channel_bitstream(v34_tx_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
-static void shell_map(v34_tx_state_t *s)
+static void shell_map_core(int m, uint32_t r0, int mjk[8])
 {
     int32_t a;
     int32_t b;
@@ -1030,39 +1031,42 @@ static void shell_map(v34_tx_state_t *s)
     int32_t g;
     int32_t h;
     int32_t r[6];
-    int32_t t1;
+    int32_t t1 = 0;
     int32_t t2;
     const uint32_t *g2;
     const uint32_t *g4;
     const uint32_t *z8;
 
-    if (s->parms.m == 0)
+    if (m == 0)
     {
-        s->mjk[0] = 0;
-        s->mjk[1] = 0;
-        s->mjk[2] = 0;
-        s->mjk[3] = 0;
-        s->mjk[4] = 0;
-        s->mjk[5] = 0;
-        s->mjk[6] = 0;
-        s->mjk[7] = 0;
+        mjk[0] = 0;
+        mjk[1] = 0;
+        mjk[2] = 0;
+        mjk[3] = 0;
+        mjk[4] = 0;
+        mjk[5] = 0;
+        mjk[6] = 0;
+        mjk[7] = 0;
         return;
     }
     /*endif*/
-    g2 = g2s[s->parms.m];
-    g4 = g4s[s->parms.m];
-    z8 = z8s[s->parms.m];
+    g2 = g2s[m];
+    g4 = g4s[m];
+    z8 = z8s[m];
 
     /* TODO: This code comes directly from the equations in V.34. Can it be made faster? */
 
-    for (a = 1;  z8[a] <= s->r0;  a++)
+    /* When 2^K is exactly M^8 (M = 2 with K = 8, or M = 4 with K = 16), the largest
+       r0 is the last 8-tuple of all, which is beyond the end of the z8 table. Stop at
+       the largest possible total ring number, 8(M - 1). */
+    for (a = 1;  a <= 8*(m - 1)  &&  z8[a] <= r0;  a++)
         /*loop*/;
     /*endfor*/
     /* We are now at a ring which is too big, so step back one */
     a--;
 
     /* V.34/9-8 */
-    t2 = s->r0 - z8[a];
+    t2 = r0 - z8[a];
     for (b = -1;  t2 >= 0;  )
     {
         b++;
@@ -1111,61 +1115,135 @@ static void shell_map(v34_tx_state_t *s)
 
     h = (r[5] - g)/g2[d];
 
-    if (c < s->parms.m)
+    if (c < m)
     {
         /* V.34/9-17 */
-        s->mjk[0] = e;
-        s->mjk[1] = c - s->mjk[0];
+        mjk[0] = e;
+        mjk[1] = c - mjk[0];
     }
     else
     {
         /* V.34/9-18 */
-        s->mjk[1] = s->parms.m - 1 - e;
-        s->mjk[0] = c - s->mjk[1];
+        mjk[1] = m - 1 - e;
+        mjk[0] = c - mjk[1];
     }
     /*endif*/
 
-    if (b - c < s->parms.m)
+    if (b - c < m)
     {
         /* V.34/9-19 */
-        s->mjk[2] = f;
-        s->mjk[3] = b - c - s->mjk[2];
+        mjk[2] = f;
+        mjk[3] = b - c - mjk[2];
     }
     else
     {
         /* V.34/9-20 */
-        s->mjk[3] = s->parms.m - 1 - f;
-        s->mjk[2] = b - c - s->mjk[3];
+        mjk[3] = m - 1 - f;
+        mjk[2] = b - c - mjk[3];
     }
     /*endif*/
 
-    if (d < s->parms.m)
+    if (d < m)
     {
         /* V.34/9-21 */
-        s->mjk[4] = g;
-        s->mjk[5] = d - s->mjk[4];
+        mjk[4] = g;
+        mjk[5] = d - mjk[4];
     }
     else
     {
         /* V.34/9-22 */
-        s->mjk[5] = s->parms.m - 1 - g;
-        s->mjk[4] = d - s->mjk[5];
+        mjk[5] = m - 1 - g;
+        mjk[4] = d - mjk[5];
     }
     /*endif*/
 
-    if (a - b - d < s->parms.m)
+    if (a - b - d < m)
     {
         /* V.34/9-23 */
-        s->mjk[6] = h;
-        s->mjk[7] = a - b - d - s->mjk[6];
+        mjk[6] = h;
+        mjk[7] = a - b - d - mjk[6];
     }
     else
     {
         /* V.34/9-24 */
-        s->mjk[7] = s->parms.m - 1 - h;
-        s->mjk[6] = a - b - d - s->mjk[7];
+        mjk[7] = m - 1 - h;
+        mjk[6] = a - b - d - mjk[7];
     }
     /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void shell_map(v34_tx_state_t *s)
+{
+    shell_map_core(s->parms.m, s->r0, s->mjk);
+}
+/*- End of function --------------------------------------------------------*/
+
+/* The average power, in grid units, of the 2D points the mapper sends with these
+   parameters and random data. Both the transmitter and the receiver use this, so the
+   data mode signal is scaled the same way at both ends. V.34/10.1.3 says the average
+   power of B1 and data mode should match that of TRN. Precoding and the non-linear
+   encoder are not allowed for. */
+float v34_data_constellation_power(const v34_parameters_t *parms)
+{
+    static const int frames = 2048;
+    uint32_t seed;
+    uint32_t r0;
+    int mjk[8];
+    int counter;
+    int kk;
+    int n;
+    int i;
+    int j;
+    int idx;
+    double ring_power;
+    double total;
+
+    seed = 0x1234567;
+    counter = 0;
+    total = 0.0;
+    for (n = 0;  n < frames;  n++)
+    {
+        /* The SWP counter, as in V.34/8.2 */
+        if (n%parms->p == 0)
+            counter = 0;
+        /*endif*/
+        kk = parms->k;
+        counter += parms->r;
+        if (counter >= parms->p)
+            counter -= parms->p;
+        else if (parms->b > 12)
+            kk--;
+        /*endif*/
+        r0 = 0;
+        for (i = 0;  i < kk;  i++)
+        {
+            seed = seed*1103515245 + 12345;
+            r0 |= ((seed >> 16) & 1) << i;
+        }
+        /*endfor*/
+        if (parms->k)
+            shell_map_core(parms->m, r0, mjk);
+        else
+            memset(mjk, 0, sizeof(mjk));
+        /*endif*/
+        for (i = 0;  i < 8;  i++)
+        {
+            /* The Q bits are uniform, so average over all of them */
+            ring_power = 0.0;
+            for (j = 0;  j < (1 << parms->q);  j++)
+            {
+                idx = (mjk[i] << parms->q) + j;
+                ring_power += v34_superconstellation[idx][0]*v34_superconstellation[idx][0]
+                            + v34_superconstellation[idx][1]*v34_superconstellation[idx][1];
+            }
+            /*endfor*/
+            total += ring_power/(1 << parms->q);
+        }
+        /*endfor*/
+    }
+    /*endfor*/
+    return (float) (total/(8.0*frames));
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -1440,8 +1518,8 @@ SPAN_DECLARE(int) v34_get_mapping_frame(v34_tx_state_t *s, int16_t bits[16])
         {
             y4321 = conv_encode_input[subsets[0]][subsets[1]];
             /* Table 11/V.34 step 9, 9.6.3.1/V.34 and 9.6.3.2/V.34 */
-            s->y0 = s->state & 1;
             s->state = s->conv_encode_table[s->state][y4321];
+            s->y0 = s->state & 1;
 //printf("Y4321 %d %d - %d %d %d\n", subsets[0], subsets[1], y4321, s->y0, s->state);
 //printf("WWW 0x%x 0x%x -> 0x%x\n", v0, y4321, s->state);
         }
@@ -2482,6 +2560,10 @@ static void prepare_mp(v34_state_t *s)
     int n;
 
     n = (s->tx.parms.max_bit_rate_code >> 1) + 1;
+    /* Do not offer more than the rate we were configured for */
+    if (n > (s->tx.bit_rate >> 1) + 1)
+        n = (s->tx.bit_rate >> 1) + 1;
+    /*endif*/
     s->tx.mp.type = 0;
     s->tx.mp.bit_rate_c_to_a = n;
     s->tx.mp.bit_rate_a_to_c = n;
@@ -2493,6 +2575,140 @@ static void prepare_mp(v34_state_t *s)
     s->tx.mp.signalling_rate_mask = (1 << n) - 1;
     s->tx.mp.asymmetric_rates_allowed = 0;
     s->tx.mp_dashed_sent = false;
+    /* The receiver needs this too, to choose the data rates */
+    s->rx.local_mp = s->tx.mp;
+}
+/*- End of function --------------------------------------------------------*/
+
+static int highest_enabled_rate(int n, int mask)
+{
+    while (n > 1  &&  !(mask & (1 << (n - 1))))
+        n--;
+    /*endwhile*/
+    return n;
+}
+/*- End of function --------------------------------------------------------*/
+
+/* Choose the data signalling rates, as bit rate codes, for each direction from the MP we
+   sent and the MP we received (V.34/11.4.1.1.3 and 11.4.1.2.3). */
+void v34_choose_data_rates(const mp_t *local, const mp_t *remote, bool calling_party, int *tx_code, int *rx_code)
+{
+    int mask;
+    int c_to_a;
+    int a_to_c;
+
+    /* If we have not sent an MP (e.g. when only listening to a line), go by the far end's */
+    if (local->bit_rate_c_to_a == 0  ||  local->bit_rate_a_to_c == 0)
+        local = remote;
+    /*endif*/
+    mask = local->signalling_rate_mask & remote->signalling_rate_mask;
+    c_to_a = (local->bit_rate_c_to_a < remote->bit_rate_c_to_a)  ?  local->bit_rate_c_to_a  :  remote->bit_rate_c_to_a;
+    a_to_c = (local->bit_rate_a_to_c < remote->bit_rate_a_to_c)  ?  local->bit_rate_a_to_c  :  remote->bit_rate_a_to_c;
+    if (!local->asymmetric_rates_allowed  ||  !remote->asymmetric_rates_allowed)
+    {
+        if (c_to_a > a_to_c)
+            c_to_a = a_to_c;
+        else
+            a_to_c = c_to_a;
+        /*endif*/
+    }
+    /*endif*/
+    c_to_a = highest_enabled_rate(c_to_a, mask);
+    a_to_c = highest_enabled_rate(a_to_c, mask);
+    if (c_to_a < 1)
+        c_to_a = 1;
+    /*endif*/
+    if (a_to_c < 1)
+        a_to_c = 1;
+    /*endif*/
+    *tx_code = ((calling_party)  ?  c_to_a  :  a_to_c)*2 - 2;
+    *rx_code = ((calling_party)  ?  a_to_c  :  c_to_a)*2 - 2;
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_data_baud(v34_state_t *s)
+{
+    complex_sig_t x;
+    float re;
+    float im;
+
+    if (s->tx.data_sym_ptr >= 8)
+    {
+        if (s->tx.stage == V34_TX_STAGE_B1  &&  s->tx.b1_mapping_frames >= s->tx.parms.p)
+        {
+            /* B1 is one data frame. Now send the user's data. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - B1 sent, data mode at %dbps\n", s->tx.parms.bit_rate);
+            s->tx.stage = V34_TX_STAGE_DATA;
+            s->tx.current_get_bit = s->tx.get_bit;
+        }
+        /*endif*/
+        v34_get_mapping_frame(&s->tx, s->tx.data_syms);
+        s->tx.b1_mapping_frames++;
+        s->tx.data_sym_ptr = 0;
+    }
+    /*endif*/
+    /* The mapper output is in Q9.7 grid units */
+    re = FP_Q9_7_TO_F(s->tx.data_syms[2*s->tx.data_sym_ptr])*s->tx.data_gain;
+    im = FP_Q9_7_TO_F(s->tx.data_syms[2*s->tx.data_sym_ptr + 1])*s->tx.data_gain;
+    s->tx.data_sym_ptr++;
+    x = complex_sig_set(TRAINING_SCALE(re), TRAINING_SCALE(im));
+    return x;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void b1_baud_init(v34_state_t *s)
+{
+    int tx_code;
+    int rx_code;
+
+    v34_choose_data_rates(&s->tx.mp, &s->rx.mp, s->tx.calling_party, &tx_code, &rx_code);
+    /* The far end's MP says which constellation shaping our transmitter should use */
+    v34_set_working_parameters(&s->tx.parms, s->tx.baud_rate, tx_code, s->rx.mp.expanded_shaping);
+    if (s->tx.parms.b <= 0)
+    {
+        /* This should not happen, as the MPs only offer rates valid at this symbol rate */
+        span_log(&s->logging, SPAN_LOG_WARNING, "Tx - no valid data rate (code %d) at this symbol rate\n", tx_code);
+        s->tx.current_getbaud = get_zero_baud;
+        return;
+    }
+    /*endif*/
+    s->tx.data_gain = TRAINING_AMP/sqrtf(v34_data_constellation_power(&s->tx.parms));
+    span_log(&s->logging,
+             SPAN_LOG_FLOW,
+             "Tx - B1, %dbps, b %d, k %d, q %d, m %d, p %d, j %d, r %d, gain %f\n",
+             s->tx.parms.bit_rate,
+             s->tx.parms.b,
+             s->tx.parms.k,
+             s->tx.parms.q,
+             s->tx.parms.m,
+             s->tx.parms.p,
+             s->tx.parms.j,
+             s->tx.parms.r,
+             s->tx.data_gain);
+    /* V.34/10.1.3.1: the scrambler, trellis encoder, differential encoder and precoder
+       start from zero for B1 */
+    s->tx.scramble_reg = 0;
+    s->tx.state = 0;
+    s->tx.y0 = 0;
+    s->tx.z = 0;
+    s->tx.c = complex_seti16(0, 0);
+    s->tx.p = complex_seti16(0, 0);
+    memset(s->tx.x, 0, sizeof(s->tx.x));
+    memset(s->tx.precoder_coeffs, 0, sizeof(s->tx.precoder_coeffs));
+    s->tx.use_non_linear_encoder = false;
+    s->tx.s_bit_cnt = 0;
+    s->tx.aux_bit_cnt = 0;
+    s->tx.step_2d = 0;
+    /* B1 has the bit inversions of the last data frame of a superframe */
+    s->tx.data_frame = 0;
+    s->tx.super_frame = s->tx.parms.j - 1;
+    s->tx.v0_pattern = 2*(s->tx.parms.j - 1);
+    /* B1 is scrambled ones */
+    s->tx.current_get_bit = fake_get_bit;
+    s->tx.b1_mapping_frames = 0;
+    s->tx.data_sym_ptr = 8;
+    s->tx.stage = V34_TX_STAGE_B1;
+    s->tx.current_getbaud = get_data_baud;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2510,13 +2726,10 @@ static complex_sig_t get_mp_or_mph_baud(v34_state_t *s)
         if (++s->tx.seq_count >= 10)
         {
             span_log(&s->logging, SPAN_LOG_FLOW, "Tx - E sent\n");
-            s->tx.stage = V34_TX_STAGE_POST_E;
+            /* V.34/11.4.1.1.4 and 11.4.1.2.4: B1 follows E */
+            b1_baud_init(s);
         }
         /*endif*/
-        return quadrant_point(q);
-    case V34_TX_STAGE_POST_E:
-        /* TODO: B1, then data mode */
-        q = diff_2bits(s, 1, 1);
         return quadrant_point(q);
     }
     /*endswitch*/
@@ -2866,6 +3079,11 @@ static int tx_cc_modulation(v34_state_t *s, int16_t amp[], int max_len)
 
     /* The V.22bis like split band modulator for configuration data and the
        half-duplex control channel. */
+    /* The primary channel modulator uses a longer filter buffer. Keep inside ours if we
+       have just switched from that. */
+    if (s->tx.rrc_filter_step >= V34_INFO_TX_FILTER_STEPS)
+        s->tx.rrc_filter_step = 0;
+    /*endif*/
     for (sample = 0;  sample < max_len;  sample++)
     {
         if ((s->tx.baud_phase += 3) >= 40)

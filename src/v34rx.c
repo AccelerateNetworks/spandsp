@@ -178,6 +178,23 @@ static int descramble(v34_rx_state_t *s, int in_bit)
 }
 /*- End of function --------------------------------------------------------*/
 
+static void data_put_bit(v34_rx_state_t *s, int bit)
+{
+    if (s->b1_active)
+    {
+        /* B1 is scrambled ones, and is not passed on */
+        s->b1_bits++;
+        if (bit != 1)
+            s->b1_errors++;
+        /*endif*/
+        return;
+    }
+    /*endif*/
+    s->data_bits++;
+    s->put_bit(s->put_bit_user_data, bit);
+}
+/*- End of function --------------------------------------------------------*/
+
 static void pack_output_bitstream(v34_rx_state_t *s)
 {
     uint8_t *t;
@@ -189,7 +206,7 @@ static void pack_output_bitstream(v34_rx_state_t *s)
     int kk;
 
     span_log(s->logging,
-             SPAN_LOG_FLOW,
+             SPAN_LOG_DEBUG_3,
              "Rx - Packed %p %8X - %X %X %X %X - %2X %2X %2X %2X %2X %2X %2X %2X\n",
              s,
              s->r0,
@@ -283,7 +300,7 @@ static void pack_output_bitstream(v34_rx_state_t *s)
         for (  ;  i < kk;  i++)
         {
             bit = bitstream_get(&s->bs, &u, 1);
-            s->put_bit(s->put_bit_user_data, descramble(s, bit));
+            data_put_bit(s, descramble(s, bit));
         }
         /*endfor*/
         /* Auxiliary data bits are not scrambled (V.34/7) */
@@ -296,7 +313,7 @@ static void pack_output_bitstream(v34_rx_state_t *s)
     for (  ;  i < bb;  i++)
     {
         bit = bitstream_get(&s->bs, &u, 1);
-        s->put_bit(s->put_bit_user_data, descramble(s, bit));
+        data_put_bit(s, descramble(s, bit));
     }
     /*endfor*/
 }
@@ -320,9 +337,41 @@ static void shell_unmap(v34_rx_state_t *s)
     const uint32_t *g4;
     const uint32_t *z8;
 
+    int limit;
+    int i;
+
+    if (s->parms.k == 0  ||  s->parms.m <= 0)
+    {
+        s->r0 = 0;
+        return;
+    }
+    /*endif*/
     g2 = g2s[s->parms.m];
     g4 = g4s[s->parms.m];
     z8 = z8s[s->parms.m];
+
+    /* Line errors can give ring numbers which no valid frame has. The g4 and z8 tables
+       only reach as far as the valid frames need, so check before using them. A valid
+       frame has a total ring number w8 with z8[w8] < 2^K. */
+    for (i = 0;  i < 8;  i++)
+    {
+        if (s->mjk[i] < 0  ||  s->mjk[i] >= s->parms.m)
+        {
+            s->r0 = 0;
+            return;
+        }
+        /*endif*/
+    }
+    /*endfor*/
+    for (limit = 0;  limit < 8*(s->parms.m - 1)  &&  z8[limit] < (1U << s->parms.k);  limit++)
+        /*loop*/;
+    /*endfor*/
+    if (s->mjk[0] + s->mjk[1] + s->mjk[2] + s->mjk[3] + s->mjk[4] + s->mjk[5] + s->mjk[6] + s->mjk[7] > limit)
+    {
+        s->r0 = 0;
+        return;
+    }
+    /*endif*/
 
     /* TODO: This code comes directly from the equations in V.34. Can it be improved? */
     n21 = (s->mjk[6] < s->parms.m - s->mjk[7])  ?  s->mjk[6]  :  (s->parms.m - 1 - s->mjk[7]);
@@ -631,7 +680,7 @@ static void viterbi_calculate_branch_errors(viterbi_t *s, complexi16_t xy[2][4],
     int k0;
     int k1;
 
-    inv = (invert)  ?  4  :  0;
+    inv = (invert)  ?  1  :  0;
     for (br = 0;  br < 8;  br++)
     {
         n = br ^ inv;
@@ -2428,6 +2477,8 @@ static const int pri_half_baud_steps[6] =
 };
 #define PRI_STEP_UNITS          (V34_RX_PULSESHAPER_COEFF_SETS*7)
 #define PRI_EQ_DELTA            0.25f
+#define PRI_EQ_FINE_FACTOR      0.125f
+#define PRI_TRN_FINE_SYMBOLS    128
 #define PRI_S_DETECT_SYMBOLS    32
 #define PRI_TRN_MIN_SYMBOLS     64
 
@@ -2451,6 +2502,8 @@ static const char *pri_stage_to_str(int stage)
         return "diff";
     case V34_PRI_RX_WAIT_QUIET:
         return "wait quiet";
+    case V34_PRI_RX_DATA:
+        return "data";
     }
     /*endswitch*/
     return "???";
@@ -2911,6 +2964,153 @@ static void pri_mp_bit(v34_rx_state_t *s, int bit)
 }
 /*- End of function --------------------------------------------------------*/
 
+static void pri_data_start(v34_rx_state_t *s)
+{
+    int tx_code;
+    int rx_code;
+
+    v34_choose_data_rates(&s->local_mp, &s->mp, s->calling_party, &tx_code, &rx_code);
+    /* Our MP told the far end which constellation shaping to use */
+    v34_set_working_parameters(&s->parms, s->baud_rate, rx_code, s->local_mp.expanded_shaping);
+    if (s->parms.b <= 0)
+    {
+        span_log(s->logging, SPAN_LOG_WARNING, "Rx - no valid data rate (code %d) at this symbol rate\n", rx_code);
+        pri_set_stage(s, V34_PRI_RX_IDLE);
+        return;
+    }
+    /*endif*/
+    s->data_energy = v34_data_constellation_power(&s->parms);
+    s->data_scale = sqrtf(s->data_energy);
+    /* Our MP told the far end which precoder and non-linear encoder to use */
+    s->data_nl = s->local_mp.use_non_linear_encoder;
+    span_log(s->logging,
+             SPAN_LOG_FLOW,
+             "Rx - B1 expected, %dbps, b %d, k %d, q %d, m %d, p %d, j %d, r %d, scale %f\n",
+             s->parms.bit_rate,
+             s->parms.b,
+             s->parms.k,
+             s->parms.q,
+             s->parms.m,
+             s->parms.p,
+             s->parms.j,
+             s->parms.r,
+             s->data_scale);
+    /* V.34/10.1.3.1: B1 starts with the scrambler, trellis encoder, differential encoder
+       and precoder all at zero */
+    s->scramble_reg = 0;
+    memset(s->x, 0, sizeof(s->x));
+    memset(s->xt, 0, sizeof(s->xt));
+    if (s->local_mp.type == 1)
+        memcpy(s->h, s->local_mp.precoder_coeffs, sizeof(s->h));
+    else
+        memset(s->h, 0, sizeof(s->h));
+    /*endif*/
+    memset(s->ww, 0, sizeof(s->ww));
+    memset(s->viterbi.vit, 0, sizeof(s->viterbi.vit));
+    s->viterbi.ptr = 0;
+    s->viterbi.windup = 15;
+    s->vit_in_4d = 0;
+    s->vit_v0_index = 2*(s->parms.j - 1);
+    s->s_bit_cnt = 0;
+    s->aux_bit_cnt = 0;
+    s->step_2d = 0;
+    /* B1 has the bit inversions of the last data frame of a superframe */
+    s->data_frame = 0;
+    s->super_frame = s->parms.j - 1;
+    s->v0_pattern = 2*(s->parms.j - 1);
+    s->data_sym_count = 0;
+    s->b1_active = true;
+    s->b1_bits = 0;
+    s->b1_errors = 0;
+    s->data_symbols = 0;
+    s->data_bits = 0;
+    s->data_mse = 0.0f;
+    pri_set_stage(s, V34_PRI_RX_DATA);
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ float slice_odd(float x)
+{
+    /* The nearest odd integer */
+    return 2.0f*floorf(0.5f*x) + 1.0f;
+}
+/*- End of function --------------------------------------------------------*/
+
+/* The non-linear projection function of V.34/9.7, for a point of energy e */
+static __inline__ float nl_phi(float e, float average_energy)
+{
+    float zeta;
+
+    zeta = 0.3125f*e/average_energy;
+    return 1.0f + zeta/6.0f + zeta*zeta/120.0f;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_data_symbol(v34_rx_state_t *s, const complexf_t *z)
+{
+    complexf_t target;
+    complexf_t err;
+    complexf_t g;
+    float gx;
+    float gy;
+    float phi;
+    int i;
+
+    g = complex_setf(z->re*s->data_scale, z->im*s->data_scale);
+    if (s->data_nl)
+    {
+        /* Undo the non-linear encoder. Phi grows with the energy of the point before
+           encoding, so find that point by iteration. */
+        phi = 1.0f;
+        for (i = 0;  i < 4;  i++)
+            phi = nl_phi((g.re*g.re + g.im*g.im)/(phi*phi), s->data_energy);
+        /*endfor*/
+        g.re /= phi;
+        g.im /= phi;
+    }
+    /*endif*/
+    gx = slice_odd(g.re);
+    gy = slice_odd(g.im);
+    phi = (s->data_nl)  ?  nl_phi(gx*gx + gy*gy, s->data_energy)  :  1.0f;
+    target = complex_setf(gx*phi/s->data_scale, gy*phi/s->data_scale);
+    err = complex_subf(&target, z);
+    s->data_mse += ((err.re*err.re + err.im*err.im) - s->data_mse)*0.01f;
+    pri_eq_tune(s, z, &target);
+    pri_track_carrier(s, z, &target);
+#if defined(V34_BYPASS_VITERBI)
+    s->data_syms[2*s->data_sym_count] = (int16_t) gx << 7;
+    s->data_syms[2*s->data_sym_count + 1] = (int16_t) gy << 7;
+#else
+    /* The Viterbi decoder takes the unsliced point, in Q9.7 */
+    /* Keep wild points (e.g. when the signal is lost) inside the Q9.7 range */
+    if (fabsf(g.re) > 200.0f)
+        g.re = copysignf(200.0f, g.re);
+    /*endif*/
+    if (fabsf(g.im) > 200.0f)
+        g.im = copysignf(200.0f, g.im);
+    /*endif*/
+    s->data_syms[2*s->data_sym_count] = (int16_t) lrintf(g.re*128.0f);
+    s->data_syms[2*s->data_sym_count + 1] = (int16_t) lrintf(g.im*128.0f);
+#endif
+    if (++s->data_sym_count >= 8)
+    {
+        v34_put_mapping_frame(s, s->data_syms);
+        s->data_sym_count = 0;
+    }
+    /*endif*/
+    if ((++s->data_symbols % 10000) == 0)
+    {
+        span_log(s->logging,
+                 SPAN_LOG_FLOW,
+                 "Rx - data, %d symbols, %d bits, MSE %.2fdB\n",
+                 s->data_symbols,
+                 s->data_bits,
+                 10.0f*log10f(s->data_mse + 1.0e-10f));
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
 static void pri_diff_bit(v34_rx_state_t *s, int bit)
 {
     uint16_t pattern;
@@ -2964,6 +3164,10 @@ static void pri_diff_bit(v34_rx_state_t *s, int bit)
         {
             span_log(s->logging, SPAN_LOG_FLOW, "Rx - E received\n");
             s->pri_events |= V34_PRI_EVENT_E;
+            /* B1 starts with the next symbol */
+            if (s->duplex)
+                pri_data_start(s);
+            /*endif*/
         }
         /*endif*/
     }
@@ -3085,6 +3289,7 @@ static void pri_s_search(v34_rx_state_t *s, int half, const complexf_t *z)
         pri_set_stage(s, V34_PRI_RX_S_BAR);
         s->pri_count = 2;
         s->pri_mse = 0.0f;
+        s->pri_mse_recent = 1.0f;
         s->pri_mse_count = 0;
         return;
     }
@@ -3215,6 +3420,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
             }
             /*endif*/
             s->pri_mse = 0.0f;
+            s->pri_mse_recent = 1.0f;
             s->pri_mse_count = 0;
         }
         /*endif*/
@@ -3244,6 +3450,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
             s->pri_trn_bits = 0;
             s->pri_trn_errors = 0;
             s->pri_mse = 0.0f;
+            s->pri_mse_recent = 1.0f;
             s->pri_mse_count = 0;
             pri_set_stage(s, V34_PRI_RX_TRN);
         }
@@ -3251,10 +3458,16 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
         break;
     case V34_PRI_RX_TRN:
         target = pri_decide(s, z, &q, &pq);
+        /* Once the equalizer has settled, use a smaller step, to reduce the noise the
+           adaptation itself adds */
+        if (s->pri_count == PRI_TRN_FINE_SYMBOLS)
+            s->pri_eq_delta *= PRI_EQ_FINE_FACTOR;
+        /*endif*/
         err = pri_eq_tune(s, z, &target);
         pri_track_carrier(s, z, &target);
         s->pri_mse += err;
         s->pri_mse_count++;
+        s->pri_mse_recent += (err - s->pri_mse_recent)*0.02f;
         nb = (s->pri_trn16)  ?  4  :  2;
         dq = (q - s->pri_last_quadrant) & 3;
         s->pri_last_quadrant = q;
@@ -3279,11 +3492,12 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
             if (++s->pri_count >= s->pri_hdx_trn_symbols - 4  &&  s->pri_count >= 64)
             {
                 span_log(s->logging, SPAN_LOG_FLOW,
-                         "Rx - TRN received, %d symbols, %d/%d bit errors, MSE %.2fdB\n",
+                         "Rx - TRN received, %d symbols, %d/%d bit errors, MSE %.2fdB (recent %.2fdB)\n",
                          s->pri_count,
                          s->pri_trn_errors,
                          s->pri_trn_bits,
-                         10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f));
+                         10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f),
+                         10.0f*log10f(s->pri_mse_recent + 1.0e-10f));
                 s->pri_events |= V34_PRI_EVENT_TRN_DONE;
                 /* TODO: hand over to the control channel receiver (V.34/12.4) */
                 pri_set_stage(s, V34_PRI_RX_IDLE);
@@ -3406,11 +3620,12 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
             {
                 /* Enough bits match, so TRN ended where this candidate started */
                 span_log(s->logging, SPAN_LOG_FLOW,
-                         "Rx - TRN ends after %d symbols, %d/%d bit errors, MSE %.2fdB (first symbol reference offset %d)\n",
+                         "Rx - TRN ends after %d symbols, %d/%d bit errors, MSE %.2fdB (recent %.2fdB) (first symbol reference offset %d)\n",
                          s->pri_count + 1 - s->pri_cand_count[i],
                          s->pri_cand_errors[i],
                          s->pri_trn_bits - nb*(s->pri_cand_count[i] - 1),
                          10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f),
+                         10.0f*log10f(s->pri_mse_recent + 1.0e-10f),
                          s->pri_cand_ref[i]);
                 s->scramble_reg = s->pri_cand_reg[i];
                 s->pri_bit_history = 0xFFFFFFFF;
@@ -3442,6 +3657,9 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
         }
         /*endfor*/
         s->pri_count++;
+        break;
+    case V34_PRI_RX_DATA:
+        pri_data_symbol(s, z);
         break;
     case V34_PRI_RX_DIFF:
         target = pri_decide(s, z, &q, &pq);
@@ -3615,7 +3833,6 @@ SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16])
     complexi16_t y[2];
 
     /* Put the four 4D symbols (eight 2D symbols) of a mapping frame */
-#define BYPASS_VITERBI
     for (i = 0;  i < 8;  i++)
     {
         s->xt[0].re = bits[2*i];
@@ -3634,18 +3851,30 @@ SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16])
 //       FP_Q9_7_TO_F(s->xy[i & 1][3].re),
 //       FP_Q9_7_TO_F(s->xy[i & 1][3].im));
         viterbi_calculate_candidate_errors(s->viterbi.error[i & 1], s->xy[i & 1], &s->yt);
-#if defined(BYPASS_VITERBI)
+#if defined(V34_BYPASS_VITERBI)
         y[i & 1].re = s->xt[0].re;
         y[i & 1].im = s->xt[0].im;
 //printf("CCD %p [%8.3f, %8.3f]\n", s, FP_Q9_7_TO_F(y[i & 1].re), FP_Q9_7_TO_F(y[i & 1].im));
 #endif
         if ((i & 1))
         {
-            /* Deal with super-frame sync inversion */
-            if ((s->data_frame*8 + s->step_2d)%(4*s->parms.p) == 0)
-                invert = (0x5FEE >> s->v0_pattern++) & 1;
+            /* Deal with super-frame sync inversion. The Viterbi decoder delays its
+               output, so this must count the 4D symbols as they go in, not as they come
+               out (V.34/9.6.3, Table 12). */
+            if (s->vit_in_4d%(2*s->parms.p) == 0)
+            {
+                invert = (0x5FEE >> s->vit_v0_index) & 1;
+                if (++s->vit_v0_index >= 2*s->parms.j)
+                    s->vit_v0_index = 0;
+                /*endif*/
+            }
             else
+            {
                 invert = false;
+            }
+            /*endif*/
+            if (++s->vit_in_4d >= 4*s->parms.p)
+                s->vit_in_4d = 0;
             /*endif*/
             viterbi_calculate_branch_errors(&s->viterbi, s->xy, invert);
             viterbi_update_path_metrics(&s->viterbi);
@@ -3660,7 +3889,7 @@ SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16])
 //       s->viterbi.branch_error[6],
 //       s->viterbi.branch_error[7],
 //       s->viterbi.windup);
-#if defined(BYPASS_VITERBI)
+#if defined(V34_BYPASS_VITERBI)
             {
 #else
             if (s->viterbi.windup)
@@ -3710,6 +3939,17 @@ SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16])
                     if (++s->data_frame >= s->parms.p)
                     {
                         s->data_frame = 0;
+                        if (s->b1_active)
+                        {
+                            span_log(s->logging,
+                                     SPAN_LOG_FLOW,
+                                     "Rx - B1 received, %d/%d bit errors, MSE %.2fdB\n",
+                                     s->b1_errors,
+                                     s->b1_bits,
+                                     10.0f*log10f(s->data_mse + 1.0e-10f));
+                            s->b1_active = false;
+                        }
+                        /*endif*/
                         if (++s->super_frame >= s->parms.j)
                         {
                             s->super_frame = 0;
@@ -3927,6 +4167,8 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.v0_pattern = 0;
     s->rx.super_frame = 0;
     s->rx.data_frame = 0;
+    s->rx.vit_in_4d = 0;
+    s->rx.vit_v0_index = 0;
     s->rx.s_bit_cnt = 0;
     s->rx.aux_bit_cnt = 0;
 

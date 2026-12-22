@@ -41,5 +41,9 @@ void log_mph(logging_state_t *log, bool tx, const mph_t *mph);
 void v34_rx_primary_channel_start(v34_rx_state_t *s, int baud_rate, int high_carrier);
 int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier);
 void v34_set_working_parameters(v34_parameters_t *s, int baud_rate, int bit_rate, int expanded);
+SPAN_DECLARE(int) v34_get_mapping_frame(v34_tx_state_t *s, int16_t bits[16]);
+SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16]);
+float v34_data_constellation_power(const v34_parameters_t *parms);
+void v34_choose_data_rates(const mp_t *local, const mp_t *remote, bool calling_party, int *tx_code, int *rx_code);
 
 /*- End of file ------------------------------------------------------------*/

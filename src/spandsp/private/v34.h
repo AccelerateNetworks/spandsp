@@ -28,7 +28,7 @@
 
 /*! The number of taps in the info data transmit pulse shaping filter */
 #define V34_INFO_TX_FILTER_STEPS            9
-#define V34_TX_FILTER_STEPS                 9
+#define V34_TX_FILTER_STEPS                 31
 
 #define V34_RX_FILTER_STEPS                 27
 #define V34_RX_PULSESHAPER_COEFF_SETS       192
@@ -138,8 +138,10 @@ enum v34_tx_stages_e
     V34_TX_STAGE_WAIT_PHASE4,
     /*! \brief E is being transmitted */
     V34_TX_STAGE_E,
-    /*! \brief Scrambled ones after E (until B1 and data mode exist) */
-    V34_TX_STAGE_POST_E,
+    /*! \brief B1 is being transmitted */
+    V34_TX_STAGE_B1,
+    /*! \brief Data mode */
+    V34_TX_STAGE_DATA,
 
     /*! \brief Half-duplex phase 2 stages (V.34/12.2) */
     /*! \brief Tone after INFO0 */
@@ -228,7 +230,9 @@ enum
     /*! Receiving differentially encoded data (J, J', MP, MP', E) */
     V34_PRI_RX_DIFF,
     /*! Waiting for the far end to go quiet */
-    V34_PRI_RX_WAIT_QUIET
+    V34_PRI_RX_WAIT_QUIET,
+    /*! \brief B1 and data mode */
+    V34_PRI_RX_DATA
 };
 
 #define V34_PRI_EQ_PRE_LEN                  15
@@ -426,13 +430,13 @@ typedef struct
 
 #if defined(SPANDSP_USE_FIXED_POINT)
     /*! \brief The root raised cosine (RRC) pulse shaping filter buffer. */
-    int16_t rrc_filter_re[V34_INFO_TX_FILTER_STEPS];
-    int16_t rrc_filter_im[V34_INFO_TX_FILTER_STEPS];
+    int16_t rrc_filter_re[V34_TX_FILTER_STEPS];
+    int16_t rrc_filter_im[V34_TX_FILTER_STEPS];
     complexi16_t lastbit;
 #else
     /*! \brief The root raised cosine (RRC) pulse shaping filter buffer. */
-    float rrc_filter_re[V34_INFO_TX_FILTER_STEPS];
-    float rrc_filter_im[V34_INFO_TX_FILTER_STEPS];
+    float rrc_filter_re[V34_TX_FILTER_STEPS];
+    float rrc_filter_im[V34_TX_FILTER_STEPS];
     complexf_t lastbit;
 #endif
     /*! \brief Current offset into the RRC pulse shaping filter buffer. */
@@ -471,6 +475,15 @@ typedef struct
     int aux_bit_cnt;
 
     uint16_t v0_pattern;
+
+    /*! \brief The 2D symbols of the current data mode mapping frame, in Q9.7 */
+    int16_t data_syms[16];
+    /*! \brief The next symbol of data_syms to send */
+    int data_sym_ptr;
+    /*! \brief Mapping frames sent since B1 started */
+    int b1_mapping_frames;
+    /*! \brief Scales grid units to the transmitted level */
+    float data_gain;
 
     uint8_t txbuf[50];
     int txbits;
@@ -662,6 +675,31 @@ typedef struct
     complexi16_t xy[2][4];
 
     viterbi_t viterbi;
+    /*! \brief 4D symbols into the Viterbi decoder since the start of the data frame */
+    int vit_in_4d;
+    /*! \brief The bit inversion pattern index for the next half data frame into the Viterbi decoder */
+    int vit_v0_index;
+
+    /*! \brief The MP we sent, which with the far end's MP sets the data rates */
+    mp_t local_mp;
+    /*! \brief Sliced 2D points of the mapping frame being received, in Q9.7 */
+    int16_t data_syms[16];
+    /*! \brief The number of 2D points in data_syms */
+    int data_sym_count;
+    /*! \brief Scales the equalizer output (TRN at unit power) to grid units */
+    float data_scale;
+    /*! \brief The average energy of the data constellation, in grid units */
+    float data_energy;
+    /*! \brief True if the far end transmitter uses the non-linear encoder (V.34/9.7) */
+    bool data_nl;
+    /*! \brief True while B1 is being received */
+    bool b1_active;
+    int b1_bits;
+    int b1_errors;
+    /*! \brief Data mode statistics */
+    int data_symbols;
+    int data_bits;
+    float data_mse;
 
     /*! \brief ww contains old z, current z and current w */
     int16_t ww[3];
@@ -854,6 +892,8 @@ typedef struct
     complexf_t pri_ls_r[V34_PRI_EQ_LEN][V34_PRI_EQ_LEN];
     complexf_t pri_ls_b[V34_PRI_EQ_LEN];
     float pri_ls_d2;
+    /*! \brief A running average of the recent squared error in TRN */
+    float pri_mse_recent;
     int pri_ls_n;
     /*! \brief The T/2 samples received during PP, for finding the PP alignment */
     complexf_t pri_pp_samples[2*288 + 2*V34_PRI_EQ_LEN + 8];
