@@ -1321,6 +1321,15 @@ static void hdx_put_tone_bit(v34_rx_state_t *s, int bit)
                 s->received_event = V34_EVENT_REVERSAL_1;
                 /* The recipient goes quiet, then sends its tone after L1/L2 */
             }
+            else if (s->received_event == V34_EVENT_REVERSAL_1)
+            {
+                /* We have sent L1/L2 and are waiting for the recipient's tone, but its tone
+                   came back with a phase reversal before we had counted 50ms of it. It
+                   missed our reversal or L1/L2 and has started again (V.34/12.2.1.4.2,
+                   12.2.2.4.2). */
+                s->hdx_restarts_seen++;
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone reversal again (probing restart %d)\n", s->hdx_restarts_seen);
+            }
             /*endif*/
         }
         else
@@ -1352,6 +1361,39 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
     /* Put info0, info1, tone A or tone B bits */
     V34_DEBUG_PRINTF("Rx bit = %d\n", bit);
     s->bitstream = (s->bitstream << 1) | bit;
+    if (s->signal_present)
+        s->hdx_signal_bits++;
+    else
+        s->hdx_signal_bits = 0;
+    /*endif*/
+    if (!s->duplex
+        &&
+        s->half_duplex_source == V34_HALF_DUPLEX_SOURCE
+        &&
+        s->stage == V34_RX_STAGE_INFOH
+        &&
+        s->received_event == V34_EVENT_TONE_SEEN
+        &&
+        s->bit_count == 0
+        &&
+        s->hdx_signal_bits >= 24
+        &&
+        (s->bitstream & 0xFFFFFF) == 0x000008)
+    {
+        /* A single phase reversal after at least 33ms of steady tone, then steady tone
+           again. INFOh starts with four reversals (fill 1111), so this is not INFOh. It is
+           the recipient going back to V.34/12.2.1.2.3 (or 12.2.2.1.3) because it missed
+           our phase reversal or L1/L2 (V.34/12.2.1.4.2, 12.2.2.4.2): treat it as its first
+           reversal again. */
+        s->hdx_restarts_seen++;
+        span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone reversal again (probing restart %d)\n", s->hdx_restarts_seen);
+        s->received_event = V34_EVENT_REVERSAL_1;
+        s->stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
+        s->persistence1 = 0;
+        s->persistence2 = 0;
+        return;
+    }
+    /*endif*/
     if (!s->duplex
         &&
         (s->stage == V34_RX_STAGE_TONE_A
@@ -1546,7 +1588,13 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                 case V34_RX_STAGE_TONE_A:
                 case V34_RX_STAGE_TONE_B:
                 case V34_RX_STAGE_INFO0:
-                    s->received_event = V34_EVENT_INFO0_BAD;
+                    /* Once INFO0 has been received, a failed frame here is a false sync
+                       in noise or in the far end's tone. Reporting it would wipe out the
+                       phase 2 event (e.g. the tone reversal) the transmitter is acting on. */
+                    if (!s->hdx_info0_seen)
+                        s->received_event = V34_EVENT_INFO0_BAD;
+                    /*endif*/
+                    break;
                 case V34_RX_STAGE_INFOH:
                     break;
                 case V34_RX_STAGE_INFO1C:
@@ -5050,6 +5098,8 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.stage = V34_RX_STAGE_INFO0;
     s->rx.hdx_info0_seen = false;
     s->rx.hdx_far_tone_seen = false;
+    s->rx.hdx_signal_bits = 0;
+    s->rx.hdx_restarts_seen = 0;
     /* The first info message is INFO0, in both half and full duplex modes (V.34/11.2 and 12.2) */
     s->rx.target_bits = 49 - (4 + 8 + 4);
 

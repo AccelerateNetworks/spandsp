@@ -387,6 +387,12 @@ typedef struct
     int ac_periods;
     /*! \brief Zero symbols still to send to empty the pulse shaping filter before silence */
     int drain_count;
+    /*! \brief Symbols of the current tone still to send, so the pulse shaping filter has
+               put the last of it out before L1/L2 replaces the CC modulator */
+    int hold_count;
+    /*! \brief Half-duplex phase 2: times the source has restarted the tone B reversal and
+               L1/L2 because the recipient asked again (V.34/12.2.1.3, 12.2.2.3) */
+    int hdx_restarts;
     /*! \brief */
     int bit_rate;
     /*! \brief The callback function used to get the next bit to be transmitted. */
@@ -1038,6 +1044,12 @@ typedef struct
     bool hdx_info0_seen;
     /*! \brief Half-duplex phase 2: the far end's tone has been seen */
     bool hdx_far_tone_seen;
+    /*! \brief Half-duplex phase 2: consecutive info bits received with the signal present,
+               used to spot the recipient restarting its tone and phase reversal */
+    int hdx_signal_bits;
+    /*! \brief Half-duplex phase 2: times the recipient has been seen restarting its tone
+               and phase reversal after we sent L1/L2 */
+    int hdx_restarts_seen;
     /*! \brief Half-duplex: the length of TRN set by INFOh, in symbols */
     int pri_hdx_trn_symbols;
     /*! \brief A descrambler fed differentially decoded bits during TRN */

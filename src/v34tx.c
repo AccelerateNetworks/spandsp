@@ -333,6 +333,7 @@ static void cc_turn_off_init(v34_state_t *s);
 static void pri_turn_off_init(v34_state_t *s);
 static void sh_baud_init_v(void *user_data);
 static complex_sig_t get_drain_baud(v34_state_t *s);
+static complex_sig_t get_hold_baud(v34_state_t *s);
 static void v34_tx_give_up(v34_state_t *s);
 static void pph_baud_init(v34_state_t *s);
 
@@ -1874,8 +1875,9 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
         /*endif*/
         break;
     case V34_TX_STAGE_HDX_REVERSAL_DELAY:
-        /* V.34/12.2.1.1.3 and 12.2.2.2.3: wait 40+-10ms, then reverse */
-        if (++s->tx.tone_duration >= 24)
+        /* V.34/12.2.1.1.3 and 12.2.2.2.3: wait 40+-10ms, then reverse. The reversal
+           reaches the line half the pulse shaping filter (4 symbols) after it is sent. */
+        if (++s->tx.tone_duration >= 24 - V34_INFO_TX_FILTER_STEPS/2)
         {
             s->tx.lastbit.re = -s->tx.lastbit.re;
             s->tx.tone_duration = 0;
@@ -1947,6 +1949,19 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
             s->tx.tone_duration = 0;
             s_not_s_baud_init(s);
             return zero;
+        }
+        /*endif*/
+        if (s->rx.hdx_restarts_seen > s->tx.hdx_restarts  &&  s->tx.hdx_restarts < 10)
+        {
+            /* V.34/12.2.1.3.3 and 12.2.2.3.2 (the recipient's side is 12.2.1.4.2 and
+               12.2.2.4.2): the recipient did not see our phase reversal and L1/L2, so it
+               has sent its tone and phase reversal again instead of INFOh. Answer that
+               reversal as the first time, then send L1/L2 again. */
+            s->tx.hdx_restarts = s->rx.hdx_restarts_seen;
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - recipient restarted probing (%d), reversing again\n", s->tx.hdx_restarts);
+            s->tx.tone_duration = 0;
+            s->tx.stage = V34_TX_STAGE_HDX_REVERSAL_DELAY;
+            break;
         }
         /*endif*/
         if (++s->tx.tone_duration == 1200)
@@ -2033,7 +2048,11 @@ static int tx_l1_l2(v34_state_t *s, int16_t amp[], int max_len)
                      ||
                      (!s->tx.duplex
                       &&
-                      (s->rx.received_event == V34_EVENT_TONE_SEEN  ||  s->tx.line_probe_cycles >= (8 + 100))))
+                      (s->rx.received_event == V34_EVENT_TONE_SEEN
+                       ||
+                       s->rx.hdx_restarts_seen > s->tx.hdx_restarts
+                       ||
+                       s->tx.line_probe_cycles >= (8 + 100))))
             {
                 /* In half-duplex mode L2 continues until the recipient's tone is detected
                    (V.34/12.2.1.1.4 and 12.2.2.2.4), with a 2s limit */
@@ -2145,6 +2164,18 @@ static void second_a_baud_init(v34_state_t *s)
     s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
     s->tx.stage = V34_TX_STAGE_POST_L2_A;
     s->tx.current_getbaud = get_second_a_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_hold_baud(v34_state_t *s)
+{
+    /* Repeat the current tone, so the symbols already in the pulse shaping filter go out
+       whole before L1/L2 takes over the output. Without this the last few symbols of the
+       tone (the 10ms after a phase reversal) were cut to about 2ms. */
+    if (--s->tx.hold_count <= 0)
+        s->tx.current_modulator = V34_MODULATION_L1_L2;
+    /*endif*/
+    return s->tx.lastbit;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -3630,6 +3661,17 @@ static int tx_cc_modulation(v34_state_t *s, int16_t amp[], int max_len)
                 s->tx.current_getbaud = get_drain_baud;
                 switched = false;
             }
+            else if (switched  &&  s->tx.current_modulator == V34_MODULATION_L1_L2  &&  s->tx.current_getbaud != get_hold_baud)
+            {
+                /* L1/L2 writes samples directly, so whatever is still in the pulse shaping
+                   filter would be lost. Keep the tone going until the symbols already sent
+                   have reached the output (V.34/11.2.1.1.6, 11.2.1.2.6, 12.2.1.1.3 and
+                   12.2.2.2.3 all need 10ms of tone after the phase reversal, before L1). */
+                s->tx.current_modulator = V34_MODULATION_CC;
+                s->tx.hold_count = (V34_INFO_TX_FILTER_STEPS + 1)/2;
+                s->tx.current_getbaud = get_hold_baud;
+                switched = false;
+            }
             /*endif*/
             s->tx.rrc_filter_re[s->tx.rrc_filter_step] = v.re;
             s->tx.rrc_filter_im[s->tx.rrc_filter_step] = v.im;
@@ -3918,6 +3960,8 @@ static int v34_tx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_
     s->tx.bit_rate = bit_rate;
     s->tx.baud_rate = baud_rate;
     s->tx.high_carrier = high_carrier;
+    s->tx.hold_count = 0;
+    s->tx.hdx_restarts = 0;
 
     s->tx.v34_carrier_phase_rate = dds_phase_ratef(carrier_frequency(s->tx.baud_rate, s->tx.high_carrier));
     if (s->calling_party)
