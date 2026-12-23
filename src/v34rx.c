@@ -166,6 +166,11 @@ static const complex_sig_t zero = {TRAINING_SCALE(0.0f), TRAINING_SCALE(0.0f)};
 
 static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample);
 static int cc_sh_search(v34_rx_state_t *s, int half, int change);
+static bool cc_pph_match(const uint8_t hist[16]);
+static void cc_pph_found(v34_rx_state_t *s);
+
+/* V.34/12.8.2: AC for more than 100ms, which is 60 symbols at 600 baud */
+#define V34_CC_AC_SYMBOLS       64
 static complexf_t cc_eq_output(v34_rx_state_t *s);
 static void pri_restart_s_search(v34_rx_state_t *s);
 static void pri_eq_reset(v34_rx_state_t *s);
@@ -2249,6 +2254,15 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
     s->eq_step = (s->eq_step + 1) & V34_EQUALIZER_MASK;
 #endif
 
+    if (!s->duplex  &&  s->cc_mode == V34_CC_RX_OFF)
+    {
+        /* Half-duplex, with the control channel off. The source is sending the primary
+           channel, and the recipient is quiet. Hold the AGC, equalizer, carrier loop and
+           symbol timing as they are, rather than let them wander on silence or noise, so
+           they are still close when the recipient's control channel comes back. */
+        return;
+    }
+    /*endif*/
     /* A T/2 spaced equalizer, which learns from QPSK decisions (V.34/10.2.4 sends every
        control channel signal as a point of the 4 point constellation, apart from PPh,
        whose 45 degree steps also land on it). An AGC keeps its input near unit power. */
@@ -2261,7 +2275,7 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
         s->cc_eq_step = 0;
     /*endif*/
 
-    if (!s->duplex  &&  s->cc_mode == V34_CC_RX_WAIT_SH)
+    if (!s->duplex  &&  (s->cc_mode == V34_CC_RX_WAIT_SH  ||  (s->cc_mode == V34_CC_RX_WAIT_PPH  &&  s->cc_hunt)))
     {
         /* After the primary channel the far end's symbol timing is new, and could be as
            much as half a symbol away from where we last sampled. Look for Sh on both
@@ -2277,9 +2291,53 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
         {
             cc_symbol_sync(s);
             s->cc_symbols++;
+            if (s->cc_mode == V34_CC_RX_WAIT_SH  &&  ++s->cc_wait_symbols >= 3*600  &&  s->half_duplex_source != V34_HALF_DUPLEX_SOURCE)
+            {
+                s->cc_wait_symbols = 0;
+                /* V.34/12.6.2.4: no Sh within 3s of the end of the primary channel data */
+                t = span_container_of(s, v34_state_t, rx);
+                v34_tx_cc_retrain(t, "no Sh from the source after 3s");
+                return;
+            }
+            /*endif*/
         }
         /*endif*/
-        if (cc_sh_search(s, s->baud_half, data_bits))
+        k = s->baud_half;
+        /* Look for AC (repeated 180 degree steps) on this half */
+        if (data_bits == 2  &&  s->cc_eq_power > 0.01f)
+        {
+            if (++s->cc_half_ac_count[k] == V34_CC_AC_SYMBOLS)
+            {
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - AC detected (half %d)\n", k);
+                s->baud_half = 0;
+                s->last_sample = y;
+                s->cc_half_ac_count[0] = 0;
+                s->cc_half_ac_count[1] = 0;
+                t = span_container_of(s, v34_state_t, rx);
+                v34_tx_cc_ac_detected(t);
+                return;
+            }
+            /*endif*/
+        }
+        else
+        {
+            s->cc_half_ac_count[k] = 0;
+        }
+        /*endif*/
+        /* Look for PPh on this half (V.34/12.6.1.3, 12.8) */
+        memmove(&s->cc_half_hist[k][0], &s->cc_half_hist[k][1], 15);
+        s->cc_half_hist[k][15] = data_bits;
+        if (s->cc_eq_power > 0.01f  &&  cc_pph_match(s->cc_half_hist[k]))
+        {
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - PPh detected (half %d)\n", k);
+            s->baud_half = 0;
+            s->last_sample = y;
+            s->cc_eq_settle = 0;
+            cc_pph_found(s);
+            return;
+        }
+        /*endif*/
+        if (s->cc_mode == V34_CC_RX_WAIT_SH  &&  cc_sh_search(s, s->baud_half, data_bits))
         {
             /* Make this the half on which we decide symbols */
             s->baud_half = 0;
@@ -2336,6 +2394,12 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
     err.re = z.re*s->cc_rot.re + z.im*s->cc_rot.im;
     err.im = z.im*s->cc_rot.re - z.re*s->cc_rot.im;
     s->cc_eq_mse += (z.re*z.re + z.im*z.im - s->cc_eq_mse)*0.02f;
+    if (!s->duplex  &&  s->mp_seen >= 2  &&  s->cc_eq_settle > 8  &&  y.re*y.re + y.im*y.im > 0.25f)
+    {
+        s->cc_err_acc += z.re*z.re + z.im*z.im;
+        s->cc_err_n++;
+    }
+    /*endif*/
     /* Only adapt while there is a signal, and once the AGC has settled on it */
     if (s->cc_eq_power > s->cc_eq_power_max)
         s->cc_eq_power_max = s->cc_eq_power;
@@ -2372,6 +2436,30 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
     s->last_sample = *sample;
     s->cc_symbols++;
 
+    if (!s->duplex
+        &&
+        (s->cc_mode == V34_CC_RX_WAIT_PPH  ||  (s->cc_mode == V34_CC_RX_RUN  &&  s->mp_seen >= 2)))
+    {
+        /* Look for AC (V.34/12.8.2), which is a run of 180 degree steps */
+        if (data_bits == 2  &&  s->cc_eq_power > 0.01f)
+        {
+            if (++s->cc_ac_count == V34_CC_AC_SYMBOLS)
+            {
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - AC detected\n");
+                s->cc_ac_count = 0;
+                t = span_container_of(s, v34_state_t, rx);
+                v34_tx_cc_ac_detected(t);
+                return;
+            }
+            /*endif*/
+        }
+        else
+        {
+            s->cc_ac_count = 0;
+        }
+        /*endif*/
+    }
+    /*endif*/
     if (!s->duplex)
     {
         switch (s->cc_mode)
@@ -2386,7 +2474,7 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
             {
                 if (++s->cc_quiet_count == 10)
                 {
-                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - control channel signal down\n");
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - control channel signal down (MSE %.1fdB over %d symbols)\n", 10.0f*log10f(s->cc_err_acc/(s->cc_err_n + 1.0e-10f) + 1.0e-10f), s->cc_err_n);
                     s->cc_mode = V34_CC_RX_OFF;
                     s->put_bit(s->put_bit_user_data, SIG_STATUS_CARRIER_DOWN);
                     return;
@@ -2408,41 +2496,12 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
         /* V.34/10.2.4.5: PPh is an 8 symbol sequence, sent 4 times. Its phase changes, in
            clockwise quarter turns (as data_bits counts them), repeat as 0, 3, 1, 0, 2, 1, 3, 2.
            Look for 2 whole periods of that, at any alignment. */
-        static const uint8_t pph_changes[8] = {0, 3, 1, 0, 2, 1, 3, 2};
-        int j;
-        int k;
-
         memmove(&s->cc_hist[0], &s->cc_hist[1], 15);
         s->cc_hist[15] = data_bits;
-        if (s->cc_symbols >= 16)
+        if (s->cc_symbols >= 16  &&  cc_pph_match(s->cc_hist))
         {
-            for (k = 0;  k < 8;  k++)
-            {
-                for (j = 0;  j < 16;  j++)
-                {
-                    if (s->cc_hist[j] != pph_changes[(j + k) & 7])
-                        break;
-                    /*endif*/
-                }
-                /*endfor*/
-                if (j == 16)
-                    break;
-                /*endif*/
-            }
-            /*endfor*/
-            if (k < 8)
-            {
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - PPh detected\n");
-                s->cc_pph_seen = true;
-                s->cc_mode = V34_CC_RX_RUN;
-                s->cc_quiet_count = 0;
-                s->mp_seen = 0;
-                s->mp_count = -1;
-                s->bitstream = 0;
-                t = span_container_of(s, v34_state_t, rx);
-                v34_tx_cc_pph_detected(t);
-            }
-            /*endif*/
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - PPh detected\n");
+            cc_pph_found(s);
         }
         /*endif*/
         return;
@@ -2468,8 +2527,13 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
             continue;
         }
         /*endif*/
-        if (s->mp_seen == 1  &&  (s->bitstream & 0xFFFFF) == 0xFFFFF)
+        if (s->mp_seen == 1
+            &&
+            ((s->bitstream & 0xFFFFF) == 0xFFFFF  ||  (s->cc_e_after_sh  &&  (s->bitstream & 0xFFFFFF) == 0x7E7E7E)))
         {
+            if ((s->bitstream & 0xFFFFF) != 0xFFFFF)
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - E missed, but HDLC flags follow\n");
+            /*endif*/
             /* E is 20 consecutive ones, which signals the end of the MPh messages,
                and the start of actual user data */
             if (s->duplex)
@@ -2480,6 +2544,8 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
             {
                 span_log(s->logging, SPAN_LOG_FLOW, "Rx - E detected, control channel data follows\n");
                 s->mp_seen = 2;
+                s->cc_err_acc = 0.0f;
+                s->cc_err_n = 0;
                 s->put_bit(s->put_bit_user_data, SIG_STATUS_CARRIER_UP);
             }
             /*endif*/
@@ -2618,6 +2684,86 @@ static complexf_t cc_eq_output(v34_rx_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+static bool cc_pph_match(const uint8_t hist[16])
+{
+    /* V.34/10.2.4.5: PPh is an 8 symbol sequence, sent 4 times. Its phase changes, in
+       clockwise quarter turns (as data_bits counts them), repeat as 0, 3, 1, 0, 2, 1, 3, 2.
+       Look for 2 whole periods of that, at any alignment. */
+    static const uint8_t pph_changes[8] = {0, 3, 1, 0, 2, 1, 3, 2};
+    int j;
+    int k;
+
+    for (k = 0;  k < 8;  k++)
+    {
+        for (j = 0;  j < 16;  j++)
+        {
+            if (hist[j] != pph_changes[(j + k) & 7])
+                break;
+            /*endif*/
+        }
+        /*endfor*/
+        if (j == 16)
+            return true;
+        /*endif*/
+    }
+    /*endfor*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void cc_pph_found(v34_rx_state_t *s)
+{
+    v34_state_t *t;
+
+    s->cc_e_after_sh = false;
+    s->cc_pph_seen = true;
+    s->cc_hunt = false;
+    s->cc_mode = V34_CC_RX_RUN;
+    s->cc_quiet_count = 0;
+    s->cc_ac_count = 0;
+    s->mp_seen = 0;
+    s->mp_count = -1;
+    s->bitstream = 0;
+    t = span_container_of(s, v34_state_t, rx);
+    v34_tx_cc_pph_detected(t);
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_rx_cc_listen_for_pph(v34_rx_state_t *s)
+{
+    /* V.34/12.6.1.3, 12.6.2.3, 12.8: look for PPh, then MPh. If the control channel
+       receiver was not running, the far end's symbol timing is not known, so hunt on both
+       half baud phases. */
+    span_log(s->logging, SPAN_LOG_FLOW, "Rx - control channel receiver waiting for PPh\n");
+    s->cc_hunt = (s->current_demodulator != V34_MODULATION_CC  ||  s->cc_mode == V34_CC_RX_WAIT_SH  ||  s->cc_mode == V34_CC_RX_OFF);
+    if (s->current_demodulator != V34_MODULATION_CC)
+    {
+        s->cc_half_last[0] = complex_setf(0.0f, 0.0f);
+        s->cc_half_last[1] = complex_setf(0.0f, 0.0f);
+        s->cc_eq_power_max = 0.0f;
+    }
+    /*endif*/
+    s->current_demodulator = V34_MODULATION_CC;
+    s->cc_mode = V34_CC_RX_WAIT_PPH;
+    s->cc_pph_seen = false;
+    s->cc_sh_seen = false;
+    s->cc_e_after_sh = false;
+    s->cc_symbols = 0;
+    s->cc_ac_count = 0;
+    s->cc_half_ac_count[0] = 0;
+    s->cc_half_ac_count[1] = 0;
+    memset(s->cc_hist, 0xFF, sizeof(s->cc_hist));
+    memset(s->cc_half_hist, 0xFF, sizeof(s->cc_half_hist));
+    s->cc_quiet_count = 0;
+    s->cc_eq_settle = 0;
+    s->mp_seen = -1;
+    s->mp_count = -1;
+    s->bitstream = 0;
+    s->bit_count = 0;
+    s->pri_wait_samples = -1;
+}
+/*- End of function --------------------------------------------------------*/
+
 static int cc_sh_search(v34_rx_state_t *s, int half, int change)
 {
     v34_state_t *t;
@@ -2633,14 +2779,16 @@ static int cc_sh_search(v34_rx_state_t *s, int half, int change)
         }
         else if (s->cc_half_sh_count[half] >= 10)
         {
-            span_log(s->logging, SPAN_LOG_FLOW, "Rx - Sh and Sh-bar detected (%d symbols of Sh, half %d)\n", s->cc_half_sh_count[half], half);
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - Sh and Sh-bar detected (%d symbols of Sh, half %d, MSE %.1fdB, other half %d)\n", s->cc_half_sh_count[half], half, 10.0f*log10f(s->cc_eq_mse + 1.0e-10f), s->cc_half_sh_count[half ^ 1]);
             s->cc_sh_seen = true;
             s->cc_mode = V34_CC_RX_RUN;
             s->cc_quiet_count = 0;
             /* Let the carrier loop pull in quickly before the equalizer adapts again */
             s->cc_eq_settle = 0;
-            /* E follows ALT */
+            /* E follows ALT. ALT never looks like HDLC flags, so if a bit error hides E,
+               flags in the data which follows will do. */
             s->mp_seen = 1;
+            s->cc_e_after_sh = true;
             s->mp_count = -1;
             s->bitstream = 0;
             t = span_container_of(s, v34_state_t, rx);
@@ -2666,7 +2814,7 @@ static int cc_sh_search(v34_rx_state_t *s, int half, int change)
 void v34_rx_cc_off(v34_rx_state_t *s)
 {
     /* The control channel receiver keeps running, but passes nothing on */
-    span_log(s->logging, SPAN_LOG_FLOW, "Rx - control channel receiver off\n");
+    span_log(s->logging, SPAN_LOG_FLOW, "Rx - control channel receiver off (MSE %.1fdB over %d symbols)\n", 10.0f*log10f(s->cc_err_acc/(s->cc_err_n + 1.0e-10f) + 1.0e-10f), s->cc_err_n);
     s->cc_mode = V34_CC_RX_OFF;
 }
 /*- End of function --------------------------------------------------------*/
@@ -2678,6 +2826,12 @@ void v34_rx_cc_resync(v34_rx_state_t *s)
     span_log(s->logging, SPAN_LOG_FLOW, "Rx - control channel receiver waiting for Sh\n");
     s->current_demodulator = V34_MODULATION_CC;
     s->cc_mode = V34_CC_RX_WAIT_SH;
+    s->cc_hunt = false;
+    s->cc_wait_symbols = 0;
+    s->cc_half_ac_count[0] = 0;
+    s->cc_half_ac_count[1] = 0;
+    memset(s->cc_half_hist, 0xFF, sizeof(s->cc_half_hist));
+    s->pri_wait_samples = -1;
     s->cc_sh_seen = false;
     s->cc_half_sh_count[0] = 0;
     s->cc_half_sh_count[1] = 0;
@@ -2703,6 +2857,7 @@ void v34_rx_primary_resync_start(v34_rx_state_t *s)
     span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel resynchronisation\n");
     s->cc_mode = V34_CC_RX_OFF;
     s->pri_resync = true;
+    s->pri_wait_samples = 0;
     s->pri_put_step = s->pri_half_baud_step;
     s->pri_half = 0;
     s->signal_present = false;
@@ -2754,6 +2909,10 @@ void v34_rx_cc_start(v34_rx_state_t *s)
     s->cc_eq_mse = 1.0f;
     s->cc_pph_seen = false;
     s->cc_mode = V34_CC_RX_WAIT_PPH;
+    s->cc_hunt = false;
+    s->cc_e_after_sh = false;
+    s->cc_ac_count = 0;
+    s->pri_wait_samples = -1;
     s->cc_sh_seen = false;
     s->cc_quiet_count = 0;
     s->cc_symbols = 0;
@@ -3416,7 +3575,8 @@ static void pri_data_start(v34_rx_state_t *s)
     else
     {
         /* V.34/12.4.1.3. Our MPh says how the source must send to us. */
-        rx_code = 2*v34_choose_hdx_rate(&s->local_mph, &s->mph) - 2;
+        s->hdx_rate_in_use = v34_choose_hdx_rate(&s->local_mph, &s->mph);
+        rx_code = 2*s->hdx_rate_in_use - 2;
         v34_mph_to_mp(&s->local_mph, &s->local_mp);
     }
     /*endif*/
@@ -3496,6 +3656,127 @@ static __inline__ float nl_phi(float e, float average_energy)
 
     zeta = 0.3125f*e/average_energy;
     return 1.0f + zeta/6.0f + zeta*zeta/120.0f;
+}
+/*- End of function --------------------------------------------------------*/
+
+static float pri_eq_centroid(v34_rx_state_t *s)
+{
+    int i;
+    int j;
+    float e[V34_PRI_EQ_LEN];
+    float low[10];
+    float floor;
+    float sum;
+    float wsum;
+    float w;
+
+    /* Where the equalizer's energy sits, in T/2 taps. On a noisy line every tap picks up
+       some noise, which would pull the measure towards the middle of the equalizer, so
+       take off a noise floor, from the smallest taps, first. */
+    for (j = 0;  j < 10;  j++)
+        low[j] = 1.0e30f;
+    /*endfor*/
+    for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
+    {
+        e[i] = s->pri_eq_coeff[i].re*s->pri_eq_coeff[i].re + s->pri_eq_coeff[i].im*s->pri_eq_coeff[i].im;
+        /* Keep the 10 smallest */
+        w = e[i];
+        for (j = 0;  j < 10;  j++)
+        {
+            if (w < low[j])
+            {
+                float t;
+
+                t = low[j];
+                low[j] = w;
+                w = t;
+            }
+            /*endif*/
+        }
+        /*endfor*/
+    }
+    /*endfor*/
+    floor = 0.0f;
+    for (j = 0;  j < 10;  j++)
+        floor += low[j];
+    /*endfor*/
+    floor *= 2.0f/10.0f;
+    sum = 0.0f;
+    wsum = 0.0f;
+    for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
+    {
+        if ((w = e[i] - floor) > 0.0f)
+        {
+            sum += w;
+            wsum += w*i;
+        }
+        /*endif*/
+    }
+    /*endfor*/
+    return (sum > 0.0f)  ?  wsum/sum  :  0.0f;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_timing_update(v34_rx_state_t *s)
+{
+    float c;
+    float x;
+
+    /* Symbol timing for the data. Two real modems' clocks differ, so the far end's
+       symbols slide past our sampling, and the equalizer's taps slide with them. Within
+       a page the equalizer follows. Over the page, fit a line to where its centre of
+       energy sits, and at the end of the page take the slope off the clock offset, which
+       then corrects the sampling all the time, training included, for later pages.
+       Closing a loop inside the page, through the equalizer's adaptation, goes unstable
+       on a noisy line, where that adaptation is slow. */
+    if (s->data_symbols < 300  ||  (s->data_symbols % 500) != 0)
+        return;
+    /*endif*/
+    if (s->data_symbols == 500)
+    {
+        s->pri_fit_n = 0;
+        s->pri_fit_x = 0.0f;
+        s->pri_fit_y = 0.0f;
+        s->pri_fit_xx = 0.0f;
+        s->pri_fit_xy = 0.0f;
+    }
+    /*endif*/
+    c = pri_eq_centroid(s);
+    x = s->data_symbols/1000.0f;
+    s->pri_fit_n++;
+    s->pri_fit_x += x;
+    s->pri_fit_y += c;
+    s->pri_fit_xx += x*x;
+    s->pri_fit_xy += x*c;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_timing_page_end(v34_rx_state_t *s)
+{
+    float d;
+    float slope;
+
+    /* At least 5000 symbols, for a fair line */
+    if (s->duplex  ||  s->pri_fit_n < 10)
+        return;
+    /*endif*/
+    d = s->pri_fit_n*s->pri_fit_xx - s->pri_fit_x*s->pri_fit_x;
+    if (d <= 0.0f)
+        return;
+    /*endif*/
+    /* T/2 taps per 1000 symbols, so per symbol */
+    slope = (s->pri_fit_n*s->pri_fit_xy - s->pri_fit_x*s->pri_fit_y)/d/1000.0f;
+    /* The equalizer shows only part of the drift within a page, as it lags, so take a
+       little more than the drift seen. Later pages then close in on the offset. */
+    s->pri_timing_freq += 1.3f*slope;
+    /* No more than 200ppm. V.34 asks for 100ppm, at each end. */
+    if (s->pri_timing_freq > 4.0e-4f)
+        s->pri_timing_freq = 4.0e-4f;
+    else if (s->pri_timing_freq < -4.0e-4f)
+        s->pri_timing_freq = -4.0e-4f;
+    /*endif*/
+    span_log(s->logging, SPAN_LOG_FLOW, "Rx - equalizer drift %.1fppm over the page. Clock offset now %.1fppm\n", slope*0.5e6f, s->pri_timing_freq*0.5e6f);
+    s->pri_fit_n = 0;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -4018,6 +4299,17 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                          10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f),
                          10.0f*log10f(s->pri_mse_recent + 1.0e-10f));
                 s->pri_events |= V34_PRI_EVENT_TRN_DONE;
+                {
+                    int n;
+
+                    /* Pick the data rate from what TRN measured (V.34/12.4.2.3 lets the
+                       recipient's MPh set the most the source may send) */
+                    n = v34_hdx_rate_from_snr(s->baud_rate, -10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f));
+                    if (s->hdx_rate_limit <= 0  ||  n < s->hdx_rate_limit)
+                        s->hdx_rate_limit = n;
+                    /*endif*/
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - rate choice from TRN: up to %dbps\n", 2400*s->hdx_rate_limit);
+                }
                 pri_set_stage(s, V34_PRI_RX_IDLE);
                 /* V.34/12.3.2.3 and 12.4.2.1: look for the source's PPh on the control channel */
                 v34_rx_cc_start(s);
@@ -4180,6 +4472,9 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
         break;
     case V34_PRI_RX_DATA:
         pri_data_symbol(s, z);
+        if (!s->duplex)
+            pri_timing_update(s);
+        /*endif*/
         break;
     case V34_PRI_RX_DIFF:
         target = pri_decide(s, z, &q, &pq);
@@ -4253,6 +4548,25 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
     for (i = 0;  i < len;  i++)
     {
         power = power_meter_update(&s->power, amp[i]);
+        if (!s->duplex  &&  s->pri_wait_samples >= 0  &&  s->pri_stage != V34_PRI_RX_DATA)
+        {
+            if (++s->pri_wait_samples >= 8*SAMPLE_RATE)
+            {
+                /* The source's primary channel has not come, or the training failed. Go
+                   back to the control channel, where the source's Sh, or its retrain,
+                   will come. */
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - no primary channel data after 8s (%s)\n", pri_stage_to_str(s->pri_stage));
+                pri_set_stage(s, V34_PRI_RX_IDLE);
+                v34_rx_cc_resync(s);
+                return 0;
+            }
+            /*endif*/
+        }
+        else if (s->pri_stage == V34_PRI_RX_DATA)
+        {
+            s->pri_wait_samples = -1;
+        }
+        /*endif*/
         if (s->pri_stage == V34_PRI_RX_DATA  &&  !s->duplex)
         {
             /* In half-duplex mode the source's turn-off must be seen even when line noise
@@ -4277,12 +4591,30 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
                        decoder chew on noise. */
                     span_log(s->logging,
                              SPAN_LOG_FLOW,
-                             "Rx - data mode ended, %d symbols, %d bits, MSE %.2fdB\n",
+                             "Rx - data mode ended, %d symbols, %d bits, MSE %.2fdB, clock offset %.1fppm\n",
                              s->data_symbols,
                              s->data_bits,
-                             10.0f*log10f(s->data_mse + 1.0e-10f));
+                             10.0f*log10f(s->data_mse + 1.0e-10f),
+                             s->pri_timing_freq*0.5e6f);
                     s->put_bit(s->put_bit_user_data, SIG_STATUS_CARRIER_DOWN);
                     pri_set_stage(s, V34_PRI_RX_IDLE);
+                    pri_timing_page_end(s);
+                    if (!s->duplex  &&  s->data_symbols > 2000)
+                    {
+                        int n;
+
+                        /* If the data was noisier than the rate allows, ask for less next time.
+                           The data's own MSE reads about 1.5dB worse than TRN's on the
+                           same line, hence the smaller margin built in here. */
+                        n = v34_hdx_rate_from_snr(s->baud_rate, 1.5f - 10.0f*log10f(s->data_mse + 1.0e-10f));
+                        if (n < s->hdx_rate_in_use  &&  (s->hdx_rate_limit <= 0  ||  n < s->hdx_rate_limit))
+                        {
+                            s->hdx_rate_limit = n;
+                            span_log(s->logging, SPAN_LOG_FLOW, "Rx - rate choice from the data: up to %dbps\n", 2400*n);
+                        }
+                        /*endif*/
+                    }
+                    /*endif*/
                     if (!s->duplex)
                     {
                         /* V.34/12.5.3.2 and 12.6.2.1: back to the control channel */
@@ -4319,6 +4651,24 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
             step = (-s->pri_put_step)/7;
             if (step > V34_RX_PULSESHAPER_COEFF_SETS - 1)
                 step = V34_RX_PULSESHAPER_COEFF_SETS - 1;
+            /*endif*/
+            if (!s->duplex)
+            {
+                int adj;
+
+                /* Timing recovery: the learned clock offset, in half symbols per symbol,
+                   applied every half symbol. A later sample means a larger step. When the
+                   far end's clock is fast, the equalizer's energy drifts to newer taps,
+                   and we must sample sooner. */
+                s->pri_timing_acc -= s->pri_timing_freq*0.5f*s->pri_half_baud_step;
+                adj = (int) s->pri_timing_acc;
+                if (adj)
+                {
+                    s->pri_put_step += adj;
+                    s->pri_timing_acc -= adj;
+                }
+                /*endif*/
+            }
             /*endif*/
             ii = vec_circular_dot_prodf(s->rrc_filter, (*s->shaper_re)[step], V34_RX_FILTER_STEPS, s->rrc_filter_step);
             qq = vec_circular_dot_prodf(s->rrc_filter, (*s->shaper_im)[step], V34_RX_FILTER_STEPS, s->rrc_filter_step);
@@ -4630,6 +4980,8 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.high_sample = 0;
     s->rx.low_samples = 0;
     s->rx.carrier_drop_pending = false;
+    /* The primary channel watchdog only runs after a resynchronisation starts */
+    s->rx.pri_wait_samples = -1;
 
     power_meter_init(&s->rx.power, 4);
 

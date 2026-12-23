@@ -333,6 +333,15 @@ static void cc_turn_off_init(v34_state_t *s);
 static void pri_turn_off_init(v34_state_t *s);
 static void sh_baud_init_v(void *user_data);
 static complex_sig_t get_drain_baud(v34_state_t *s);
+static void v34_tx_give_up(v34_state_t *s);
+static void pph_baud_init(v34_state_t *s);
+
+/* Control channel retrains (V.34/12.8) allowed before V.34 gives up on the line */
+/* 6s periods of AC with no answer, before giving up */
+#define V34_HDX_MAX_AC_PERIODS      20
+#define V34_HDX_MAX_RETRAINS        5
+/* V.34/12.6: 3s at 600 baud */
+#define V34_HDX_CC_TIMEOUT          (3*600)
 
 /* Enough zero symbols to empty each pulse shaping filter */
 #define V34_TX_DRAIN_BAUDS          (V34_TX_FILTER_STEPS/2 + 1)
@@ -2606,6 +2615,10 @@ static void prepare_mph(v34_state_t *s)
     if (s->tx.parms.max_bit_rate_code > 0  &&  n > (s->tx.parms.max_bit_rate_code >> 1) + 1)
         n = (s->tx.parms.max_bit_rate_code >> 1) + 1;
     /*endif*/
+    /* Don't ask for more than this modem has measured the line can take */
+    if (s->rx.hdx_rate_limit > 0  &&  n > s->rx.hdx_rate_limit)
+        n = s->rx.hdx_rate_limit;
+    /*endif*/
     if (n < 1)
         n = 1;
     else if (n > 14)
@@ -2645,6 +2658,28 @@ static int highest_enabled_rate(int n, int mask)
     while (n > 1  &&  !(mask & (1 << (n - 1))))
         n--;
     /*endwhile*/
+    return n;
+}
+/*- End of function --------------------------------------------------------*/
+
+int v34_hdx_rate_from_snr(int baud_rate, float snr_db)
+{
+    static const int max_n[6] = {9, 11, 11, 12, 13, 14};
+    int n;
+    float bits;
+
+    /* The highest rate code N (2400N bit/s) the measured SNR allows at this symbol rate.
+       A constellation carrying b bits a symbol needs about 10log10(2^b)dB plus a margin.
+       The 7dB margin comes from tests with added noise, where the rate this picks ran
+       without errors in the data. */
+    for (n = max_n[baud_rate];  n > 1;  n--)
+    {
+        bits = 2400.0f*n/baud_rate_parameters[baud_rate].baud_rate;
+        if (3.0103f*bits + 7.0f <= snr_db)
+            break;
+        /*endif*/
+    }
+    /*endfor*/
     return n;
 }
 /*- End of function --------------------------------------------------------*/
@@ -3006,6 +3041,24 @@ static void cc_data_baud_init(v34_state_t *s)
 
 void v34_tx_cc_pph_detected(v34_state_t *s)
 {
+    switch (s->tx.stage)
+    {
+    case V34_TX_STAGE_HDX_AC:
+        /* V.34/12.8.1: the far end has answered our AC with PPh */
+        pph_baud_init(s);
+        return;
+    case V34_TX_STAGE_HDX_SH:
+    case V34_TX_STAGE_HDX_FIRST_ALT:
+        /* V.34/12.6.1.3: the recipient wants new modulation parameters */
+        if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - the recipient asks for new parameters\n");
+            pph_baud_init(s);
+        }
+        /*endif*/
+        return;
+    }
+    /*endswitch*/
     /* V.34/12.4.2.1: the recipient answers the source's PPh with its own PPh */
     if (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  &&  s->tx.current_modulator == V34_MODULATION_SILENCE)
     {
@@ -3024,9 +3077,160 @@ void v34_tx_cc_sh_detected(v34_state_t *s)
     {
         s->tx.silence_next = NULL;
         s->tx.tone_duration = 0;
+        if (s->rx.hdx_rate_limit > 0  &&  s->rx.hdx_rate_limit < s->rx.hdx_rate_in_use)
+        {
+            /* V.34/12.6.2.3: we want a different data rate, so restart the control channel
+               with PPh, and send a new MPh */
+            span_log(&s->logging,
+                     SPAN_LOG_FLOW,
+                     "Tx - asking for %dbps instead of %dbps\n",
+                     2400*s->rx.hdx_rate_limit,
+                     2400*s->rx.hdx_rate_in_use);
+            v34_rx_cc_listen_for_pph(&s->rx);
+            pph_baud_init(s);
+            return;
+        }
+        /*endif*/
         sh_baud_init(s);
     }
     /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_ac_baud(v34_state_t *s)
+{
+    /* V.34/10.2.4.1: AC alternates point 0 and point 0 turned by 180 degrees, with no
+       differential encoding and no scrambling */
+    if (s->rx.cc_pph_seen)
+    {
+        /* V.34/12.8.1: the far end has answered with PPh. Send PPh, then ALT. */
+        pph_baud_init(s);
+    }
+    else if (++s->tx.ac_symbols >= 6*600)
+    {
+        /* Nothing has answered for a while. The source may still be sending a long page
+           on the primary channel, and it cannot answer until that ends, so allow as long
+           as a page can take, which is about as long as T.30 waits too. */
+        s->tx.ac_symbols = 0;
+        if (++s->tx.ac_periods > V34_HDX_MAX_AC_PERIODS)
+        {
+            s->tx.retrains = V34_HDX_MAX_RETRAINS + 1;
+            v34_tx_give_up(s);
+        }
+        /*endif*/
+    }
+    /*endif*/
+    return training_constellation_4[(s->tx.ac_symbols & 1)  ?  2  :  0];
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_tx_give_up(v34_state_t *s)
+{
+    span_log(&s->logging, SPAN_LOG_WARNING, "Tx - V.34 cannot hold the line after %d retrains. Giving up.\n", s->tx.retrains - 1);
+    s->tx.silence_next = NULL;
+    s->tx.cc_data = false;
+    tx_silence_init(s, 3600000);
+    v34_rx_cc_off(&s->rx);
+    s->rx.put_bit(s->rx.put_bit_user_data, SIG_STATUS_TRAINING_FAILED);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_rate_step_down(v34_state_t *s)
+{
+    int n;
+
+    /* After a failure, the recipient asks for a lower data rate next time */
+    if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+        return;
+    /*endif*/
+    n = (s->rx.hdx_rate_in_use > 0)  ?  s->rx.hdx_rate_in_use  :  s->rx.hdx_rate_limit;
+    if (s->rx.hdx_rate_limit > 0  &&  s->rx.hdx_rate_limit < n)
+        n = s->rx.hdx_rate_limit;
+    /*endif*/
+    if (n > 1)
+    {
+        s->rx.hdx_rate_limit = n - 1;
+        span_log(&s->logging, SPAN_LOG_FLOW, "Tx - next data rate limit %dbps\n", 2400*s->rx.hdx_rate_limit);
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_cc_retrain(v34_state_t *s, const char *why)
+{
+    /* V.34/12.8.1: initiate a control channel retrain */
+    if (s->tx.duplex  ||  s->tx.stage == V34_TX_STAGE_HDX_AC)
+        return;
+    /*endif*/
+    if (++s->tx.retrains > V34_HDX_MAX_RETRAINS)
+    {
+        v34_tx_give_up(s);
+        return;
+    }
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - control channel retrain %d (%s)\n", s->tx.retrains, why);
+    hdx_rate_step_down(s);
+    v34_rx_cc_listen_for_pph(&s->rx);
+    s->tx.silence_next = NULL;
+    s->tx.tone_duration = 0;
+    s->tx.cc_data = false;
+    s->tx.hdx_resync = false;
+    s->tx.ac_symbols = 0;
+    s->tx.cc_watchdog = 0;
+    s->tx.current_get_bit = s->tx.get_bit;
+    s->tx.current_modulator = V34_MODULATION_CC;
+    s->tx.stage = V34_TX_STAGE_HDX_AC;
+    s->tx.current_getbaud = get_ac_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_cc_ac_detected(v34_state_t *s)
+{
+    /* V.34/12.8.2: respond to the far end's retrain, unless we are already doing so. A
+       retrain is of the control channel, so not while we send the primary channel. The
+       far end keeps sending AC, so we will answer it once the page is out. */
+    if (s->tx.current_modulator != V34_MODULATION_CC  &&  s->tx.current_modulator != V34_MODULATION_SILENCE)
+        return;
+    /*endif*/
+    switch (s->tx.stage)
+    {
+    case V34_TX_STAGE_HDX_PPH:
+        return;
+    case V34_TX_STAGE_HDX_SECOND_ALT:
+    case V34_TX_STAGE_HDX_MPH:
+        /* The initiator is still sending AC, so it missed our PPh. Send it again. */
+        {
+            int watchdog;
+
+            /* Keep the watchdog running, so endless AC still ends in a retrain, which
+               counts towards giving up */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - AC still there, so PPh again\n");
+            watchdog = s->tx.cc_watchdog;
+            pph_baud_init(s);
+            s->tx.cc_watchdog = watchdog;
+        }
+        return;
+    }
+    /*endswitch*/
+    if (s->tx.stage != V34_TX_STAGE_HDX_AC)
+    {
+        if (++s->tx.retrains > V34_HDX_MAX_RETRAINS)
+        {
+            v34_tx_give_up(s);
+            return;
+        }
+        /*endif*/
+        hdx_rate_step_down(s);
+    }
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - answering the far end's control channel retrain\n");
+    v34_rx_cc_listen_for_pph(&s->rx);
+    s->tx.silence_next = NULL;
+    s->tx.tone_duration = 0;
+    s->tx.cc_data = false;
+    s->tx.hdx_resync = false;
+    s->tx.current_get_bit = s->tx.get_bit;
+    pph_baud_init(s);
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -3128,6 +3332,8 @@ static complex_sig_t get_pph_baud(v34_state_t *s)
 static void pph_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - pph_baud_init()\n");
+    s->tx.silence_next = NULL;
+    s->tx.cc_watchdog = 0;
     s->tx.tone_duration = 0;
     s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.stage = V34_TX_STAGE_HDX_PPH;
@@ -3188,10 +3394,10 @@ static complex_sig_t get_first_alt_baud(v34_state_t *s)
     {
         e_baud_init(s);
     }
-    else if (s->tx.tone_duration == 3*600)
+    else if (s->tx.tone_duration >= V34_HDX_CC_TIMEOUT)
     {
-        /* V.34/12.6.1.5 calls for a control channel retrain here, which we do not do */
-        span_log(&s->logging, SPAN_LOG_WARNING, "Tx - no Sh from the far end after 3s\n");
+        /* V.34/12.6.1.5 and 12.6.2.5 */
+        v34_tx_cc_retrain(s, "no Sh or E from the far end after 3s");
     }
     /*endif*/
     return training_constellation_4[s->tx.diff];
@@ -3236,6 +3442,7 @@ static void sh_baud_init(v34_state_t *s)
 {
     /* V.34/12.6: the start of control channel resynchronisation */
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - sh_baud_init()\n");
+    s->tx.cc_watchdog = 0;
     s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
     s->tx.tone_duration = 0;
     s->tx.current_modulator = V34_MODULATION_CC;
@@ -3388,6 +3595,26 @@ static int tx_cc_modulation(v34_state_t *s, int16_t amp[], int max_len)
         if ((s->tx.baud_phase += 3) >= 40)
         {
             s->tx.baud_phase -= 40;
+            if (!s->tx.duplex)
+            {
+                if (s->tx.stage == V34_TX_STAGE_HDX_CC_DATA  &&  s->rx.mp_seen >= 2)
+                {
+                    /* Both ends are on the control channel, so all is well */
+                    s->tx.cc_watchdog = 0;
+                    s->tx.retrains = 0;
+                    s->tx.ac_periods = 0;
+                }
+                else if (s->tx.stage >= V34_TX_STAGE_HDX_SH
+                         &&
+                         s->tx.stage <= V34_TX_STAGE_HDX_CC_DATA
+                         &&
+                         ++s->tx.cc_watchdog >= V34_HDX_CC_TIMEOUT + 600)
+                {
+                    v34_tx_cc_retrain(s, "the control channel did not come up");
+                }
+                /*endif*/
+            }
+            /*endif*/
             v = s->tx.current_getbaud(s);
             switched = (s->tx.current_modulator != V34_MODULATION_CC);
             if (switched  &&  s->tx.current_modulator == V34_MODULATION_SILENCE  &&  s->tx.current_getbaud != get_drain_baud)
@@ -3635,7 +3862,22 @@ SPAN_DECLARE(int) v34_half_duplex_change_mode(v34_state_t *s, int mode)
     case V34_HALF_DUPLEX_CONTROL_CHANNEL:
         /* The source, sending primary channel data, ends it (V.34/12.5.3.1). The recipient
            goes back to the control channel by itself, when the primary channel signal ends. */
-        if (s->tx.duplex  ||  s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  ||  s->tx.stage != V34_TX_STAGE_DATA)
+        if (s->tx.duplex)
+            return -1;
+        /*endif*/
+        if (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE
+            &&
+            s->tx.current_modulator == V34_MODULATION_SILENCE
+            &&
+            s->rx.current_demodulator == V34_MODULATION_V34)
+        {
+            /* The recipient needs to talk, while waiting for a primary channel which has not
+               come. The only way back is a control channel retrain (V.34/12.8). */
+            v34_tx_cc_retrain(s, "the recipient needs the control channel");
+            return 0;
+        }
+        /*endif*/
+        if (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  ||  s->tx.stage != V34_TX_STAGE_DATA)
             return -1;
         /*endif*/
         s->rx.half_duplex_state =

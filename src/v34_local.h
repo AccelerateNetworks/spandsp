@@ -42,7 +42,11 @@ void v34_rx_primary_channel_start(v34_rx_state_t *s, int baud_rate, int high_car
 void v34_rx_cc_start(v34_rx_state_t *s);
 void v34_tx_cc_pph_detected(v34_state_t *s);
 void v34_tx_cc_sh_detected(v34_state_t *s);
+void v34_tx_cc_ac_detected(v34_state_t *s);
+void v34_tx_cc_retrain(v34_state_t *s, const char *why);
+int v34_hdx_rate_from_snr(int baud_rate, float snr_db);
 void v34_rx_cc_resync(v34_rx_state_t *s);
+void v34_rx_cc_listen_for_pph(v34_rx_state_t *s);
 void v34_rx_cc_off(v34_rx_state_t *s);
 void v34_rx_primary_resync_start(v34_rx_state_t *s);
 void v34_mph_to_mp(const mph_t *mph, mp_t *mp);
@@ -54,7 +58,9 @@ enum
     V34_CC_RX_OFF = 0,
     V34_CC_RX_WAIT_PPH,
     V34_CC_RX_WAIT_SH,
-    V34_CC_RX_RUN
+    V34_CC_RX_RUN,
+    /* The far end's control channel has stopped. Watch for AC (a retrain). */
+    V34_CC_RX_QUIET
 };
 int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier);
 void v34_set_working_parameters(v34_parameters_t *s, int baud_rate, int bit_rate, int expanded);
