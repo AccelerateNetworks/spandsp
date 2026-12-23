@@ -3707,61 +3707,36 @@ static __inline__ float nl_phi(float e, float average_energy)
 }
 /*- End of function --------------------------------------------------------*/
 
-static float pri_eq_centroid(v34_rx_state_t *s)
+static float pri_eq_delay(v34_rx_state_t *s)
 {
+    complexf_t num;
+    complexf_t den;
+    float mag;
     int i;
-    int j;
-    float e[V34_PRI_EQ_LEN];
-    float low[10];
-    float floor;
-    float sum;
-    float wsum;
-    float w;
 
-    /* Where the equalizer's energy sits, in T/2 taps. On a noisy line every tap picks up
-       some noise, which would pull the measure towards the middle of the equalizer, so
-       take off a noise floor, from the smallest taps, first. */
-    for (j = 0;  j < 10;  j++)
-        low[j] = 1.0e30f;
-    /*endfor*/
+    /* The equalizer's group delay at the middle of the band (baseband 0Hz), in T/2 taps:
+       Re(sum(i*c[i])/sum(c[i])), which is -d(phase)/d(omega) of its response there. When
+       the far end's symbols slide by d taps, the equalizer's response is multiplied by
+       exp(-j.omega.d), so this moves by d, whatever the shape of the line. It is linear in
+       the taps, so it moves smoothly as the timing slides between taps. The energy
+       centroid used before did not: it swung by 2 or 3 taps each time the timing passed
+       half way between two taps, so the per-page fit read the clock offset wrongly,
+       sometimes with the wrong sign. */
+    num = complex_setf(0.0f, 0.0f);
+    den = complex_setf(0.0f, 0.0f);
     for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
     {
-        e[i] = s->pri_eq_coeff[i].re*s->pri_eq_coeff[i].re + s->pri_eq_coeff[i].im*s->pri_eq_coeff[i].im;
-        /* Keep the 10 smallest */
-        w = e[i];
-        for (j = 0;  j < 10;  j++)
-        {
-            if (w < low[j])
-            {
-                float t;
-
-                t = low[j];
-                low[j] = w;
-                w = t;
-            }
-            /*endif*/
-        }
-        /*endfor*/
+        num.re += i*s->pri_eq_coeff[i].re;
+        num.im += i*s->pri_eq_coeff[i].im;
+        den.re += s->pri_eq_coeff[i].re;
+        den.im += s->pri_eq_coeff[i].im;
     }
     /*endfor*/
-    floor = 0.0f;
-    for (j = 0;  j < 10;  j++)
-        floor += low[j];
-    /*endfor*/
-    floor *= 2.0f/10.0f;
-    sum = 0.0f;
-    wsum = 0.0f;
-    for (i = 0;  i < V34_PRI_EQ_LEN;  i++)
-    {
-        if ((w = e[i] - floor) > 0.0f)
-        {
-            sum += w;
-            wsum += w*i;
-        }
-        /*endif*/
-    }
-    /*endfor*/
-    return (sum > 0.0f)  ?  wsum/sum  :  0.0f;
+    mag = den.re*den.re + den.im*den.im;
+    if (mag < 1.0e-6f)
+        return -1.0f;
+    /*endif*/
+    return (num.re*den.re + num.im*den.im)/mag;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -3772,9 +3747,9 @@ static void pri_timing_update(v34_rx_state_t *s)
 
     /* Symbol timing for the data. Two real modems' clocks differ, so the far end's
        symbols slide past our sampling, and the equalizer's taps slide with them. Within
-       a page the equalizer follows. Over the page, fit a line to where its centre of
-       energy sits, and at the end of the page take the slope off the clock offset, which
-       then corrects the sampling all the time, training included, for later pages.
+       a page the equalizer follows. Over the page, fit a line to its delay, and at the
+       end of the page take the slope off the clock offset, which then corrects the
+       sampling all the time, training included, for later pages.
        Closing a loop inside the page, through the equalizer's adaptation, goes unstable
        on a noisy line, where that adaptation is slow. */
     if (s->data_symbols < 300  ||  (s->data_symbols % 500) != 0)
@@ -3789,7 +3764,9 @@ static void pri_timing_update(v34_rx_state_t *s)
         s->pri_fit_xy = 0.0f;
     }
     /*endif*/
-    c = pri_eq_centroid(s);
+    if ((c = pri_eq_delay(s)) < 0.0f)
+        return;
+    /*endif*/
     x = s->data_symbols/1000.0f;
     s->pri_fit_n++;
     s->pri_fit_x += x;
@@ -3814,9 +3791,10 @@ static void pri_timing_page_end(v34_rx_state_t *s)
     /*endif*/
     /* T/2 taps per 1000 symbols, so per symbol */
     slope = (s->pri_fit_n*s->pri_fit_xy - s->pri_fit_x*s->pri_fit_y)/d/1000.0f;
-    /* The equalizer shows only part of the drift within a page, as it lags, so take a
-       little more than the drift seen. Later pages then close in on the offset. */
-    s->pri_timing_freq += 1.3f*slope;
+    /* The equalizer's delay follows the drift closely (85ppm of 100ppm seen on a first
+       page, while the equalizer was still settling), so take the drift as seen. Later
+       pages close in on the offset. */
+    s->pri_timing_freq += slope;
     /* No more than 200ppm. V.34 asks for 100ppm, at each end. */
     if (s->pri_timing_freq > 4.0e-4f)
         s->pri_timing_freq = 4.0e-4f;
