@@ -127,6 +127,9 @@ struct audio_buf_s
 {
     int16_t amp[SAMPLES_PER_CHUNK];
     int len;
+    /* Nothing arrived for this block: the receiver gets fax_rx_fillin(), as FreeSWITCH gives
+       it for a comfort noise frame (-j) */
+    bool fillin;
 };
 
 struct chain_element_s
@@ -202,11 +205,14 @@ static clock_skew_t clock_skew[7];
                   that many ms later is lost: comfort noise in its place, no change of
                   timing (a carrier dropping 20ms with a timestamp jump, as some carriers do
                   where the control channel restarts)
-       ccfs=ms    at the same point, a comfort noise slot is inserted, and 3 slots later
-                  a real slot is thrown away to catch up (FreeSWITCH, a late packet)
-       cng=P      in any slot, with P% chance, insert a comfort noise slot, and throw a real
-                  one away 1 to 5 slots later
+       ccfs=ms    at the same point, a comfort noise slot is inserted, and the 3rd real slot
+                  after it is thrown away to catch up (FreeSWITCH, a late packet)
+       cng=P      in any slot, with P% chance, insert a comfort noise slot, and throw away
+                  the 1st to 5th real slot after it
        drop=P     in any slot, with P% chance, the slot is lost (comfort noise in its place)
+       noise      comfort noise slots carry about -65dBm0 noise through fax_rx(), as a gateway
+                  upstream would. By default they are fax_rx_fillin() calls, as mod_spandsp
+                  makes for FreeSWITCH's comfort noise frames: no samples at all.
        seed=N     random seed
        at=N       only the FAX at chain position N (default: every FAX) */
 #define SLOT_LEN                160
@@ -220,18 +226,22 @@ typedef struct
     int ccfs_ms;
     int cng_pc;
     int drop_pc;
+    bool noise;
     unsigned int seed;
 } slot_impair_cfg_t;
 
 typedef struct
 {
     int16_t fifo[SLOT_LEN*SLOT_FIFO_SLOTS];
+    bool fifo_fill[SLOT_FIFO_SLOTS];
     int fifo_len;
     /* Samples until a control channel restart event fires, or -1 */
     int cc_lost_in;
     int cc_fs_in;
-    /* Slots until a real slot is thrown away, or -1 */
+    /* Real slots until one is thrown away, or -1 */
     int drop_in;
+    /* Catch-up drops still owed after that one */
+    int drops_owed;
     int last_stage;
     unsigned int rng;
     int inserted;
@@ -287,6 +297,8 @@ static void slot_impair_parse(const char *spec)
             slot_impair_cfg.drop_pc = atoi(tok + 5);
         else if (strncmp(tok, "seed=", 5) == 0)
             slot_impair_cfg.seed = (unsigned int) atoi(tok + 5);
+        else if (strcmp(tok, "noise") == 0)
+            slot_impair_cfg.noise = true;
         else if (strncmp(tok, "at=", 3) == 0)
             slot_impair_cfg.at = atoi(tok + 3);
         else
@@ -309,11 +321,36 @@ static void slot_impair_init(slot_impair_t *p, int i)
     p->rng = slot_impair_cfg.seed*7919 + i;
 }
 
-/* amp must hold exactly SLOT_LEN samples. stage is the terminal's V.34 transmit stage, or -1. */
-static void slot_impair_process(slot_impair_t *p, int16_t amp[], int stage, int i)
+static void slot_fifo_pop(slot_impair_t *p, int16_t amp[], bool *fill)
+{
+    if (amp)
+        memcpy(amp, p->fifo, SLOT_LEN*sizeof(int16_t));
+    /*endif*/
+    if (fill)
+        *fill = p->fifo_fill[0];
+    /*endif*/
+    p->fifo_len -= SLOT_LEN;
+    memmove(p->fifo, &p->fifo[SLOT_LEN], p->fifo_len*sizeof(int16_t));
+    memmove(p->fifo_fill, &p->fifo_fill[1], (SLOT_FIFO_SLOTS - 1)*sizeof(bool));
+}
+
+static void slot_catch_up(slot_impair_t *p, int n)
+{
+    /* Another late packet while a catch-up is pending: both are owed */
+    if (p->drop_in >= 0)
+        p->drops_owed++;
+    else
+        p->drop_in = n;
+    /*endif*/
+}
+
+/* amp must hold exactly SLOT_LEN samples. stage is the terminal's V.34 transmit stage, or -1.
+   Returns true if, in place of amp, the receiver should get a fill-in. */
+static bool slot_impair_process(slot_impair_t *p, int16_t amp[], int stage, int i)
 {
     bool insert;
     bool lost;
+    bool fill;
 
     if (stage >= 0  &&  stage != p->last_stage)
     {
@@ -344,24 +381,29 @@ static void slot_impair_process(slot_impair_t *p, int16_t amp[], int stage, int 
     {
         insert = true;
         p->cc_fs_in = -1;
-        p->drop_in = 3;
+        slot_catch_up(p, 3);
     }
     /*endif*/
     if (slot_impair_cfg.drop_pc  &&  (int) (slot_rand(p)%100) < slot_impair_cfg.drop_pc)
         lost = true;
     /*endif*/
-    if (slot_impair_cfg.cng_pc  &&  p->drop_in < 0  &&  (int) (slot_rand(p)%100) < slot_impair_cfg.cng_pc)
+    if (slot_impair_cfg.cng_pc  &&  !insert  &&  (int) (slot_rand(p)%100) < slot_impair_cfg.cng_pc)
     {
         insert = true;
-        p->drop_in = 1 + slot_rand(p)%5;
+        slot_catch_up(p, 1 + slot_rand(p)%5);
     }
     /*endif*/
     /* The real slot joins the queue, lost or not */
     if (p->fifo_len + SLOT_LEN <= SLOT_LEN*SLOT_FIFO_SLOTS)
     {
+        p->fifo_fill[p->fifo_len/SLOT_LEN] = false;
         if (lost)
         {
-            slot_comfort_noise(p, &p->fifo[p->fifo_len]);
+            if (slot_impair_cfg.noise)
+                slot_comfort_noise(p, &p->fifo[p->fifo_len]);
+            else
+                p->fifo_fill[p->fifo_len/SLOT_LEN] = true;
+            /*endif*/
             p->lost++;
             printf("Impairment at %d: a slot lost\n", i);
         }
@@ -372,28 +414,45 @@ static void slot_impair_process(slot_impair_t *p, int16_t amp[], int stage, int 
         /*endif*/
         p->fifo_len += SLOT_LEN;
     }
+    else
+    {
+        printf("Impairment at %d: queue full, a slot thrown away\n", i);
+    }
     /*endif*/
     if (insert)
     {
         /* The packet is late: comfort noise now, and everything after it comes later */
-        slot_comfort_noise(p, amp);
         p->inserted++;
         printf("Impairment at %d: comfort noise slot inserted\n", i);
-        return;
+        if (slot_impair_cfg.noise)
+        {
+            slot_comfort_noise(p, amp);
+            return false;
+        }
+        /*endif*/
+        return true;
     }
     /*endif*/
-    memcpy(amp, p->fifo, SLOT_LEN*sizeof(int16_t));
-    p->fifo_len -= SLOT_LEN;
-    memmove(p->fifo, &p->fifo[SLOT_LEN], p->fifo_len*sizeof(int16_t));
-    if (p->drop_in >= 0  &&  --p->drop_in < 0  &&  p->fifo_len >= SLOT_LEN)
+    slot_fifo_pop(p, amp, &fill);
+    if (p->drop_in >= 0  &&  --p->drop_in < 0)
     {
-        /* Catch up: a real slot is thrown away */
-        p->fifo_len -= SLOT_LEN;
-        memmove(p->fifo, &p->fifo[SLOT_LEN], p->fifo_len*sizeof(int16_t));
-        p->dropped++;
-        printf("Impairment at %d: a slot thrown away to catch up\n", i);
+        if (p->fifo_len >= SLOT_LEN)
+        {
+            /* Catch up: a real slot is thrown away */
+            slot_fifo_pop(p, NULL, NULL);
+            p->dropped++;
+            printf("Impairment at %d: a slot thrown away to catch up\n", i);
+        }
+        /*endif*/
+        if (p->drops_owed > 0)
+        {
+            p->drops_owed--;
+            p->drop_in = 1;
+        }
+        /*endif*/
     }
     /*endif*/
+    return fill;
 }
 
 static void clock_skew_init(clock_skew_t *c, double ppm)
@@ -1771,7 +1830,17 @@ int main(int argc, char *argv[])
                     /*endfor*/
                 }
                 /*endif*/
-                fax_rx(chain[i].node.fax_state, chain[i].path.audio_in_buf->amp, chain[i].path.audio_in_buf->len);
+                if (chain[i].path.audio_in_buf->fillin)
+                {
+                    /* As mod_spandsp does for a comfort noise frame from FreeSWITCH */
+                    fax_rx_fillin(chain[i].node.fax_state, chain[i].path.audio_in_buf->len);
+                    chain[i].path.audio_in_buf->fillin = false;
+                }
+                else
+                {
+                    fax_rx(chain[i].node.fax_state, chain[i].path.audio_in_buf->amp, chain[i].path.audio_in_buf->len);
+                }
+                /*endif*/
                 if (!t30_call_active(chain[i].t30_state))
                 {
                     chain[i].completed = true;
@@ -1825,7 +1894,10 @@ int main(int argc, char *argv[])
                         stage = chain[i].node.fax_state->modems.fast_modems.v34.tx.stage;
                     /*endif*/
 #endif
-                    slot_impair_process(&slot_impair[i], chain[i].path.audio_out_buf->amp, stage, i);
+                    chain[i].path.audio_out_buf->fillin = slot_impair_process(&slot_impair[i], chain[i].path.audio_out_buf->amp, stage, i);
+                    if (chain[i].path.audio_out_buf->fillin)
+                        vec_zeroi16(chain[i].path.audio_out_buf->amp, chain[i].path.audio_out_buf->len);
+                    /*endif*/
                 }
                 /*endif*/
                 if (chain[i].awgn_state)
