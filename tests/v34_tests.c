@@ -77,6 +77,8 @@ int rx_bad_bits = 0;
 
 char *decode_test_file = NULL;
 int replay_start = 0;
+/* Sample count of a replay, for the times in its HDLC frame reports */
+int replay_now = -1;
 
 static void test_mute(const char *env, int16_t amp[], int at, int len)
 {
@@ -285,6 +287,9 @@ static void hdlc_handler(void *user_data, const uint8_t *buf, int len, int ok)
 {
     int i;
 
+    if (replay_now >= 0)
+        printf("%.3fs ", (float) replay_now/SAMPLE_RATE);
+    /*endif*/
     printf("OK %d, len %d\n", ok, len);
     if (len > 0)
     {
@@ -306,7 +311,13 @@ static void v34_decode_putbit(void *user_data, int bit)
     if (bit < 0)
     {
         /* Special conditions */
+        if (replay_now >= 0)
+            printf("%.3fs ", (float) replay_now/SAMPLE_RATE);
+        /*endif*/
         printf("V.34 rx status is %s (%d)\n", signal_status_to_str(bit), bit);
+        if (!first)
+            hdlc_rx_put_bit(&hdlc_rx, bit);
+        /*endif*/
         return;
     }
     /*endif*/
@@ -839,6 +850,7 @@ int main(int argc, char *argv[])
     int max_seconds;
     int total_samples;
     int force_at;
+    const char *mode_list;
     int force_code;
     int force_high;
     int force_trn16;
@@ -1035,8 +1047,36 @@ int main(int argc, char *argv[])
         }
         /*endif*/
         total_samples = 0;
+        /* V34_REPLAY_MODES=secs:P,secs:C,... switches the replayed half-duplex modem to the
+           primary channel (P) or back to the control channel (C) at those times in the
+           recording, as T.30 did in the real call, so page ends can be replayed */
+        mode_list = getenv("V34_REPLAY_MODES");
         for (;;)
         {
+            replay_now = total_samples;
+            while (mode_list  &&  *mode_list)
+            {
+                float secs;
+                char what;
+
+                if (sscanf(mode_list, "%f:%c", &secs, &what) != 2)
+                {
+                    mode_list = NULL;
+                    break;
+                }
+                /*endif*/
+                if (total_samples < (int) (secs*SAMPLE_RATE))
+                    break;
+                /*endif*/
+                printf("%.3fs replay: change to the %s channel: %s\n",
+                       (float) total_samples/SAMPLE_RATE,
+                       (what == 'P')  ?  "primary"  :  "control",
+                       (v34_half_duplex_change_mode(&v34_caller, (what == 'P')  ?  V34_HALF_DUPLEX_PRIMARY_CHANNEL  :  V34_HALF_DUPLEX_CONTROL_CHANNEL) == 0)  ?  "done"  :  "refused");
+                if ((mode_list = strchr(mode_list, ',')))
+                    mode_list++;
+                /*endif*/
+            }
+            /*endwhile*/
             if (force_at >= 0  &&  total_samples >= force_at)
             {
                 printf("Forcing primary channel reception at %.3fs\n", (float) total_samples/SAMPLE_RATE);
