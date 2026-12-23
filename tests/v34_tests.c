@@ -77,6 +77,25 @@ int rx_bad_bits = 0;
 
 char *decode_test_file = NULL;
 int replay_start = 0;
+
+static void test_mute(const char *env, int16_t amp[], int at, int len)
+{
+    const char *e;
+    float secs;
+    float ms;
+    int i;
+
+    if ((e = getenv(env)) == NULL  ||  sscanf(e, "%f,%f", &secs, &ms) != 2)
+        return;
+    /*endif*/
+    for (i = 0;  i < len;  i++)
+    {
+        if (at + i >= (int) (secs*SAMPLE_RATE)  &&  at + i < (int) ((secs + ms/1000.0f)*SAMPLE_RATE))
+            amp[i] = 0;
+        /*endif*/
+    }
+    /*endfor*/
+}
 int use_gui = false;
 
 static const int valid_bit_rates[] =
@@ -757,7 +776,7 @@ static void v34_mapping_frame_tests(int test_baud_rate, int test_bps, bool duple
     v34_set_get_aux_bit(&v34_caller, v34_get_aux_bit, &v34_caller);
     v34_set_put_aux_bit(&v34_caller, v34_put_aux_bit, &v34_caller);
     logging = v34_get_logging_state(&v34_caller);
-    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
     span_log_set_tag(logging, "caller  ");
 
     if (v34_init(&v34_answerer, test_baud_rate, test_bps, true, duplex, v34_get_bit, &v34_answerer, v34_put_bit, &v34_answerer) == NULL)
@@ -769,7 +788,7 @@ static void v34_mapping_frame_tests(int test_baud_rate, int test_bps, bool duple
     v34_set_get_aux_bit(&v34_answerer, v34_get_aux_bit, &v34_caller);
     v34_set_put_aux_bit(&v34_answerer, v34_put_aux_bit, &v34_caller);
     logging = v34_get_logging_state(&v34_answerer);
-    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
     span_log_set_tag(logging, "answerer");
 
     for (i = 0;  i < 1000;  i++)
@@ -1158,7 +1177,7 @@ int main(int argc, char *argv[])
     v34_tx_power(&v34_caller, signal_level);
     //v34_set_qam_report_handler(&v34_caller, qam_report, (void *) &qam_caller);
     logging = v34_get_logging_state(&v34_caller);
-    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
     span_log_set_tag(logging, "caller  ");
 
     memset(&v8_call_parms, 0, sizeof(v8_call_parms));
@@ -1200,12 +1219,15 @@ int main(int argc, char *argv[])
     }
     /*endif*/
     apply_test_request(&v34_answerer, false);
+    /* V34_TEST_INFOH_TRN16=1: the half-duplex recipient asks for the 16 point TRN */
+    v34_caller.tx.infoh_request_trn16 =
+    v34_answerer.tx.infoh_request_trn16 = (getenv("V34_TEST_INFOH_TRN16") != NULL);
     v34_set_get_aux_bit(&v34_answerer, v34_get_aux_bit, &v34_caller);
     v34_set_put_aux_bit(&v34_answerer, v34_put_aux_bit, &v34_caller);
     v34_tx_power(&v34_answerer, signal_level);
     //v34_set_qam_report_handler(&v34_answerer, qam_report, (void *) &qam_answerer);
     logging = v34_get_logging_state(&v34_answerer);
-    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
     span_log_set_tag(logging, "answerer");
 
     qam_caller.s = &v34_caller;
@@ -1336,6 +1358,12 @@ int main(int argc, char *argv[])
                              answerer_model_amp,
                              answerer_amp,
                              samples);
+        /* V34_TEST_MUTE_C2A=secs,ms and V34_TEST_MUTE_A2C=secs,ms silence one direction of
+           the line for a while, e.g. to make the far modem miss a phase reversal */
+        test_mute("V34_TEST_MUTE_C2A", caller_model_amp, total_samples, samples);
+        test_mute("V34_TEST_MUTE_A2C", answerer_model_amp, total_samples, samples);
+        span_log_bump_samples(v34_get_logging_state(&v34_caller), samples);
+        span_log_bump_samples(v34_get_logging_state(&v34_answerer), samples);
 
         if (answerer_phase == 0)
         {
