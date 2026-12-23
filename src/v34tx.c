@@ -2791,6 +2791,8 @@ static int highest_enabled_rate(int n, int mask)
 int v34_hdx_rate_from_snr(int baud_rate, float snr_db)
 {
     static const int max_n[6] = {9, 11, 11, 12, 13, 14};
+    /* V.34 Table 7: 2400bit/s is only valid at 2400 baud. The other symbol rates start at 4800bit/s. */
+    static const int min_n[6] = {1, 2, 2, 2, 2, 2};
     int n;
     float bits;
 
@@ -2798,7 +2800,7 @@ int v34_hdx_rate_from_snr(int baud_rate, float snr_db)
        A constellation carrying b bits a symbol needs about 10log10(2^b)dB plus a margin.
        The 7dB margin comes from tests with added noise, where the rate this picks ran
        without errors in the data. */
-    for (n = max_n[baud_rate];  n > 1;  n--)
+    for (n = max_n[baud_rate];  n > min_n[baud_rate];  n--)
     {
         bits = 2400.0f*n/baud_rate_parameters[baud_rate].baud_rate;
         if (3.0103f*bits + 7.0f <= snr_db)
@@ -3273,7 +3275,8 @@ static void hdx_rate_step_down(v34_state_t *s)
     if (s->rx.hdx_rate_limit > 0  &&  s->rx.hdx_rate_limit < n)
         n = s->rx.hdx_rate_limit;
     /*endif*/
-    if (n > 1)
+    /* V.34 Table 7: 2400bit/s is only valid at 2400 baud */
+    if (n > ((s->rx.baud_rate == V34_BAUD_RATE_2400)  ?  1  :  2))
     {
         s->rx.hdx_rate_limit = n - 1;
         span_log(&s->logging, SPAN_LOG_FLOW, "Tx - next data rate limit %dbps\n", 2400*s->rx.hdx_rate_limit);
