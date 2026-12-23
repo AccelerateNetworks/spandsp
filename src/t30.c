@@ -4497,6 +4497,16 @@ static void process_state_f_post_rcp_mcf(t30_state_t *s, const uint8_t *msg, int
     case T30_CRP:
         repeat_last_command(s);
         break;
+    case T30_PPS:
+    case T30_EOP:
+    case T30_PRI_EOP:
+        /* Our MCF for the last page did not reach the sender, so it asked again. The page
+           is already stored, so give the same answer again, rather than ending the call
+           with both ends thinking it failed. The sender's retry limit bounds this. */
+        span_log(&s->logging, SPAN_LOG_FLOW, "%s again after our MCF. Sending MCF again\n", t30_frametype(msg[2]));
+        set_state(s, T30_STATE_F_POST_RCP_MCF);
+        send_simple_frame(s, T30_MCF);
+        break;
     case T30_FNV:
         process_rx_fnv(s, msg, len);
         break;
