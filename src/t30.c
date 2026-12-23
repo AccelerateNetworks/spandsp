@@ -1390,7 +1390,7 @@ int t30_build_dis_or_dtc(t30_state_t *s)
         set_ctrl_bit(s->local_dis_dtc_frame, T30_DIS_BIT_T38);
     /*endif*/
     /* Bit 6 says we can do V.8, which we only run for V.34 half-duplex */
-    if ((s->supported_modems & T30_SUPPORT_V34HDX))
+    if ((s->supported_modems & T30_SUPPORT_V34HDX)  &&  !s->v8_not_offered)
         set_ctrl_bit(s->local_dis_dtc_frame, 6);
     /*endif*/
     /* No 3G mobile  */

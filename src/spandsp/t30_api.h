@@ -464,6 +464,13 @@ SPAN_DECLARE(void) t30_set_iaf_mode(t30_state_t *s, int iaf);
     \param v34_mode True for V.34 half-duplex operation. */
 SPAN_DECLARE(void) t30_set_v34_mode(t30_state_t *s, bool v34_mode);
 
+/*! Say whether DIS offers V.8 (bit 6) when V.34 half-duplex is among the supported modems.
+    A T.38 terminal turns this off when the agreed T.38 version cannot carry V.8.
+    \brief Say whether DIS offers V.8.
+    \param s The T.30 context.
+    \param offered True to offer V.8 (the default). */
+SPAN_DECLARE(void) t30_set_v8_offered(t30_state_t *s, bool offered);
+
 /*! Specify if error correction mode (ECM) is allowed by a T.30 context.
     \brief Select ECM capability.
     \param s The T.30 context.

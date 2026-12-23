@@ -173,6 +173,8 @@ static void v34_fallback(fax_state_t *s)
     span_log(&s->logging, SPAN_LOG_FLOW, "No V.34. Continuing with the V.17, V.29 and V.27ter modems\n");
     s->v34_phase = FAX_V34_OFF;
     t30_set_v34_mode(&s->t30, false);
+    /* V.8 has failed or been skipped, so DIS must not invite a CI */
+    t30_set_v8_offered(&s->t30, false);
     s->modems.current_rx_type = -1;
     s->modems.current_tx_type = -1;
     fax_set_rx_type(s, s->last_rx_type[0], s->last_rx_type[1], s->last_rx_type[2], s->last_rx_type[3]);
@@ -472,6 +474,7 @@ static void v8_begin(fax_state_t *s)
         return;
     }
     /*endif*/
+    t30_set_v8_offered(&s->t30, true);
     /* The calling side says whether it will send or receive. It sends if it has a
        document to send. */
     memset(&v8_parms, 0, sizeof(v8_parms));

@@ -54,6 +54,8 @@ struct t30_state_s
     /*! \brief True when the modem is V.34 half-duplex, so T.30 Annex F applies: no TCF,
                and ECM only */
     bool v34_mode;
+    /*! \brief True if V.8 must not be offered in DIS (bit 6), even with V.34 among the supported modems */
+    bool v8_not_offered;
     /*! \brief A bit mask of the currently supported modem types. */
     int supported_modems;
     /*! \brief A bit mask of the currently supported image compression modes for use

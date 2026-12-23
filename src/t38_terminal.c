@@ -1256,6 +1256,8 @@ static int stream_ced(t38_terminal_state_t *s)
                of silence, starting the delay with a no signal indication makes sense.
                We do need a 200ms delay, as that is a specification requirement. */
             fe->timed_step = T38_TIMED_STEP_CED_2;
+            /* DIS offers V.8 only if V.8 can run over the agreed T.38 version */
+            t30_set_v8_offered(&s->t30, t38_v34_allowed(s));
             if ((delay = t38_core_send_indicator(&fe->t38, T38_IND_NO_SIGNAL)) < 0)
                 return delay;
             /*endif*/
@@ -1320,6 +1322,8 @@ static int stream_cng(t38_terminal_state_t *s)
                be sending 200ms of silence, according to T.30, starting that delay with
                a no signal indication makes sense. */
             fe->timed_step = T38_TIMED_STEP_CNG_2;
+            /* DIS offers V.8 only if V.8 can run over the agreed T.38 version */
+            t30_set_v8_offered(&s->t30, t38_v34_allowed(s));
             if ((delay = t38_core_send_indicator(&fe->t38, T38_IND_NO_SIGNAL)) < 0)
                 return delay;
             /*endif*/
@@ -1614,6 +1618,8 @@ static void t38_v34_fallback(t38_terminal_state_t *s, const char *why)
     span_log(&s->logging, SPAN_LOG_FLOW, "No V.34 (%s). Continuing as ordinary T.38\n", why);
     s->t38_fe.v34_state = T38_V34_OFF;
     t30_set_v34_mode(&s->t30, false);
+    /* V.8 is over for this call, so DIS must not invite a CI */
+    t30_set_v8_offered(&s->t30, false);
 }
 /*- End of function --------------------------------------------------------*/
 

@@ -784,6 +784,13 @@ SPAN_DECLARE(void) t30_set_v34_mode(t30_state_t *s, bool v34_mode)
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(void) t30_set_v8_offered(t30_state_t *s, bool offered)
+{
+    s->v8_not_offered = !offered;
+    t30_build_dis_or_dtc(s);
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(void) t30_set_iaf_mode(t30_state_t *s, int iaf)
 {
     s->iaf = iaf;
