@@ -2040,6 +2040,12 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
         /*endif*/
         break;
     case V34_TX_STAGE_HDX_REVERSAL_DELAY:
+        if (hdx_is_source(s)  &&  s->rx.hdx_info0_repeat_req)
+        {
+            hdx_info0_repeat_init(s, "the recipient is sending INFO0 again, so it did not get ours");
+            return get_hdx_info0_repeat_baud(s);
+        }
+        /*endif*/
         /* V.34/12.2.1.1.3 and 12.2.2.2.3: wait 40+-10ms, then reverse. The reversal
            reaches the line half the pulse shaping filter (4 symbols) after it is sent. */
         if (++s->tx.tone_duration >= 24 - V34_INFO_TX_FILTER_STEPS/2)
@@ -2158,6 +2164,17 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
         /*endif*/
         break;
     case V34_TX_STAGE_HDX_POST_L2_TONE:
+        /* The recipient missed our INFO0 altogether, sent its tone for a while, then
+           started sending its INFO0 again (V.34/12.2.1.4.1, 12.2.2.4.1). What we took for
+           its tone reversal was the start of that INFO0, so it will not send INFOh: send
+           our INFO0 again. Bit 28 of its INFO0 stays set once it has ours, so this cannot
+           be an old request. */
+        if (s->rx.hdx_info0_repeat_req)
+        {
+            hdx_info0_repeat_init(s, "the recipient is sending INFO0 again, so it did not get ours");
+            return get_hdx_info0_repeat_baud(s);
+        }
+        /*endif*/
         /* V.34/12.2.1.1.4 and 12.2.2.2.4: send tone until INFOh is received, then start
            phase 3 */
         if (s->rx.received_event == V34_EVENT_INFOH_OK)

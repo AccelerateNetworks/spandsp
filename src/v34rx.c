@@ -1474,7 +1474,20 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
            itself never has a long run without phase reversals. A bad CRC does the same,
            below. Allow a whole second, so the echo of our own tone, before the far end's
            INFO0 has arrived, is not taken for it. */
-        if (bit == 0  &&  s->signal_present)
+        if (s->hdx_signal_bits >= 24  &&  (s->bitstream & 0xFFFFFF) == 0x000008)
+        {
+            /* A single phase reversal after steady tone, then steady tone again: the far
+               end's tone reversal (V.34/12.2.1.1.2, 12.2.1.2.3, 12.2.2.1.3, 12.2.2.2.2),
+               which only follows its INFO0. INFO0 starts with four reversals (fill 1111),
+               so this is not INFO0. Our own tone does not reverse before we have the far
+               end's INFO0, so this is not our echo either. A far end that keeps going round
+               its tone and reversal, with silence between (12.2.1.4.2), never gives a whole
+               second of tone, so without this we never ask for its INFO0 again. */
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - tone reversal but no INFO0, so INFO0 was missed\n");
+            s->received_event = V34_EVENT_INFO0_BAD;
+            s->hdx_info0_tone_run = 0;
+        }
+        else if (bit == 0  &&  s->signal_present)
         {
             if (++s->hdx_info0_tone_run == 600)
             {
@@ -1645,6 +1658,21 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                 span_log(s->logging, SPAN_LOG_FLOW, "Rx - test: failing the CRC of this INFO0\n");
                 s->test_info0_corrupted = true;
                 s->crc ^= 0x1234;
+            }
+            /*endif*/
+            if (s->crc == 0
+                &&
+                (s->test_miss_info0 & ((s->calling_party)  ?  1  :  2))
+                &&
+                !s->test_info0_missed
+                &&
+                (s->stage == V34_RX_STAGE_INFO0  ||  s->stage == V34_RX_STAGE_TONE_A  ||  s->stage == V34_RX_STAGE_TONE_B))
+            {
+                /* As if the frame had never been seen: no event at all */
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - test: losing this INFO0 altogether\n");
+                s->test_info0_missed = true;
+                s->bit_count = 0;
+                return;
             }
             /*endif*/
 #endif
@@ -5312,6 +5340,21 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
        12.2.1.3.1, 12.2.1.4.1 in half duplex) */
     s->rx.test_bad_info0 = 0;
     s->rx.test_info0_corrupted = false;
+    /* V34_TEST_MISS_INFO0=caller|answerer|both: that modem loses the first good INFO0 it
+       receives altogether, as if its sync was never found (half duplex 12.2.1.3.1 etc.) */
+    s->rx.test_miss_info0 = 0;
+    s->rx.test_info0_missed = false;
+    if (getenv("V34_TEST_MISS_INFO0"))
+    {
+        if (strcmp(getenv("V34_TEST_MISS_INFO0"), "caller") == 0)
+            s->rx.test_miss_info0 = 1;
+        else if (strcmp(getenv("V34_TEST_MISS_INFO0"), "answerer") == 0)
+            s->rx.test_miss_info0 = 2;
+        else
+            s->rx.test_miss_info0 = 3;
+        /*endif*/
+    }
+    /*endif*/
     if (getenv("V34_TEST_BAD_INFO0"))
     {
         if (strcmp(getenv("V34_TEST_BAD_INFO0"), "caller") == 0)
