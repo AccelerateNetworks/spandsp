@@ -3120,6 +3120,29 @@ static void unexpected_non_final_frame(t30_state_t *s, const uint8_t *msg, int l
 }
 /*- End of function --------------------------------------------------------*/
 
+static bool v34_awaiting_response(t30_state_t *s)
+{
+    /* States where we sent a command, and T4 waits for its response. T4 also runs where
+       we are the answerer (e.g. waiting for DCN after MCF), and there a repeat is ours to
+       give only on a valid command (T.30 5.4.1). */
+    switch (s->state)
+    {
+    case T30_STATE_R:
+    case T30_STATE_D_POST_TCF:
+    case T30_STATE_II_Q:
+    case T30_STATE_IV_PPS_NULL:
+    case T30_STATE_IV_PPS_Q:
+    case T30_STATE_IV_PPS_RNR:
+    case T30_STATE_IV_EOR:
+    case T30_STATE_IV_EOR_RNR:
+    case T30_STATE_IV_CTC:
+        return true;
+    }
+    /*endswitch*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
 static void unexpected_final_frame(t30_state_t *s, const uint8_t *msg, int len)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Unexpected %s frame in state %s\n", t30_frametype(msg[2]), state_names[s->state]);
@@ -7010,19 +7033,6 @@ static void t30_hdlc_rx_status(void *user_data, int status)
             case TIMER_IS_T4C:
                 timer_t4_dropped_start(s);
                 break;
-            case TIMER_IS_T4:
-                /* In V.34 mode the far end's control channel only stops while we wait for a
-                   response if something has gone wrong: no response is coming on it. As
-                   with a carrier drop under V.21, repeat the command after T4-dropped. T4
-                   itself keeps running, rather than T4-dropped, which a carrier up would
-                   park as T4C, as no carrier drop would follow on the control channel. */
-                if (s->v34_mode  &&  s->timer_t2_t4 > milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD))
-                {
-                    span_log(&s->logging, SPAN_LOG_FLOW, "V.34: no control channel from the far end. Repeating the command in %dms\n", DEFAULT_TIMER_T4_V34_BAD);
-                    s->timer_t2_t4 = milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD);
-                }
-                /*endif*/
-                break;
             }
             /*endswitch*/
         }
@@ -7160,6 +7170,8 @@ SPAN_DECLARE(void) t30_hdlc_accept(void *user_data, const uint8_t *msg, int len,
                 if (s->v34_mode
                     &&
                     s->timer_t2_t4_is == TIMER_IS_T4
+                    &&
+                    v34_awaiting_response(s)
                     &&
                     s->timer_t2_t4 > milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD))
                 {
