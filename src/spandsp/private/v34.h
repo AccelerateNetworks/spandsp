@@ -463,6 +463,8 @@ typedef struct
 #else
     float gain;
 #endif
+    /*! \brief The gain for the nominal transmit power, before any power reduction */
+    float nominal_gain;
 
 #if defined(SPANDSP_USE_FIXED_POINT)
     /*! \brief The root raised cosine (RRC) pulse shaping filter buffer. */

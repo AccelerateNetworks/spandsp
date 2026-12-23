@@ -486,6 +486,12 @@ static void prepare_info1a(v34_state_t *s)
 static void prepare_infoh(v34_state_t *s)
 {
     s->tx.infoh.power_reduction = 0;
+#if defined(V34_TEST_HOOKS)
+    /* V34_TEST_INFOH_POWER_REDUCTION=dB: ask the source for a power reduction */
+    if (getenv("V34_TEST_INFOH_POWER_REDUCTION"))
+        s->tx.infoh.power_reduction = atoi(getenv("V34_TEST_INFOH_POWER_REDUCTION")) & 7;
+    /*endif*/
+#endif
     /* In 35ms steps. 20 gives 700ms of TRN. */
     s->tx.infoh.length_of_trn = 20;
     s->tx.infoh.use_high_carrier = 0;
@@ -2457,6 +2463,15 @@ static void s_not_s_baud_init(v34_state_t *s)
             /* V.34/12.3.1.1: the source modem sends 70+-5ms of silence, then S, S-bar, PP
                and TRN, using the parameters in the INFOh it received */
             tx_primary_parameters(s, s->rx.infoh.baud_rate, s->rx.infoh.use_high_carrier);
+            /* V.34/12.2 Table 22: INFOh bits 12:14 give the minimum power reduction the
+               recipient wants from our transmitter, from its line probing. Some
+               network paths fail S or TRN at full power. */
+            if (s->rx.infoh.power_reduction > 0)
+            {
+                s->tx.gain = s->tx.nominal_gain*db_to_amplitude_ratio(-(float) s->rx.infoh.power_reduction);
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - transmit power reduced by %ddB, as INFOh asks\n", s->rx.infoh.power_reduction);
+            }
+            /*endif*/
             s->tx.stage = V34_TX_STAGE_PRE_S;
             s->tx.tone_duration = 70*baud_rate_parameters[s->tx.baud_rate].baud_rate/1000;
             span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel %d baud, %.1fHz carrier\n", baud_rate_parameters[s->tx.baud_rate].baud_rate, carrier_frequency(s->tx.baud_rate, s->tx.high_carrier));
@@ -3884,6 +3899,7 @@ SPAN_DECLARE(void) v34_tx_power(v34_state_t *s, float power)
 #else
     s->tx.gain = 0.223f*db_to_amplitude_ratio(power - DBM0_MAX_SINE_POWER)*32768.0f/TX_PULSESHAPER_GAIN;
 #endif
+    s->tx.nominal_gain = s->tx.gain;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -4078,6 +4094,8 @@ static int v34_tx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_
 
     s->tx.line_probe_step = 0;
     s->tx.line_probe_cycles = 0;
+    /* Undo any power reduction a previous INFOh asked for */
+    s->tx.gain = s->tx.nominal_gain;
     s->tx.line_probe_scaling = 0.0008f*s->tx.gain;
 
     s->tx.training_stage = 0x100;
