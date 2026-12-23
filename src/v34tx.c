@@ -316,6 +316,7 @@ CC is 1200Hz at nominal
 static void tx_silence_init(v34_state_t *s, int duration);
 static void transmission_preamble_init(v34_state_t *s);
 static void info0_baud_init(v34_state_t *s);
+static bool fdx_info0_again(v34_state_t *s);
 static void initial_ab_not_ab_baud_init(v34_state_t *s);
 static void l1_l2_signal_init(v34_state_t *s);
 static void second_a_baud_init(v34_state_t *s);
@@ -1646,13 +1647,11 @@ static complex_sig_t get_info0_baud(v34_state_t *s)
     bit = get_data_bit(&s->tx);
     if (s->tx.txptr >= s->tx.txbits)
     {
-        /* Are we at the initial stage, where A or B comes next, or at the retry
-           stage, where we keep repeating INFO0 */
-        if (s->tx.stage == V34_TX_STAGE_INFO0)
-            initial_ab_not_ab_baud_init(s);
-        else
-            info0_baud_init(s);
-        /*endif*/
+        /* After INFO0, whether the first one or a repeat, tone A or B follows
+           (V.34/11.2.1.1.1, 11.2.1.2.1). A repeat used to send INFO0 again, and
+           again, for ever: nothing ever moved the retry stage on. The tone stages
+           send INFO0 again if the far end's INFO0 is still bad. */
+        initial_ab_not_ab_baud_init(s);
     }
     /*endif*/
     if (bit)
@@ -1676,6 +1675,41 @@ static void info0_baud_init(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+static bool fdx_info0_again(v34_state_t *s)
+{
+    /* Full duplex phase 2 (V.34/11.2.1.1.1, 11.2.1.2.1): send INFO0 again if the far end's
+       INFO0 failed, or its tone came with no good INFO0, or it sent INFO0 again without
+       acknowledging ours (bit 28), so it did not get ours. The event is used up here, or
+       the next tone stage would see it again at once, and INFO0 would never stop. */
+    if (s->rx.received_event == V34_EVENT_INFO0_BAD
+        ||
+        (s->rx.received_event == V34_EVENT_TONE_SEEN  &&  !s->rx.hdx_info0_seen)
+        ||
+        s->rx.hdx_info0_repeat_req)
+    {
+        /* A good INFO0 that asks for ours again still counts as received, so the tone
+           stage that follows our INFO0 can go on from it */
+        if (s->rx.received_event != V34_EVENT_INFO0_OK)
+            s->rx.received_event = V34_EVENT_NONE;
+        /*endif*/
+        s->rx.hdx_info0_repeat_req = false;
+        s->tx.info0_acknowledgement = s->rx.hdx_info0_seen;
+        if (++s->tx.hdx_info0_repeats > 10)
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - INFO0 exchange failed after %d repeats\n", s->tx.hdx_info0_repeats - 1);
+            v34_tx_give_up(s);
+            return true;
+        }
+        /*endif*/
+        span_log(&s->logging, SPAN_LOG_FLOW, "Tx - INFO0 again (%d)\n", s->tx.hdx_info0_repeats);
+        info0_baud_init(s);
+        return true;
+    }
+    /*endif*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
 static complex_sig_t get_initial_fdx_a_not_a_baud(v34_state_t *s)
 {
     /* Answering side */
@@ -1692,6 +1726,10 @@ static complex_sig_t get_initial_fdx_a_not_a_baud(v34_state_t *s)
         break;
     case V34_TX_STAGE_FIRST_A:
         /* Continue sending pure tone until we see an INFO0c message (V.34/11.2.1.2.3) */
+        /* Go back to sending INFO0a until we get a clean INFO0c, if need be */
+        if (fdx_info0_again(s))
+            break;
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_INFO0_OK)
         {
             /* First reversal seen - send a phase reversal back */
@@ -1699,17 +1737,15 @@ static complex_sig_t get_initial_fdx_a_not_a_baud(v34_state_t *s)
             s->tx.tone_duration = 1;
             s->tx.stage = V34_TX_STAGE_FIRST_NOT_A;
         }
-        else if (s->rx.received_event == V34_EVENT_INFO0_BAD
-                 ||
-                 s->rx.received_event == V34_EVENT_TONE_SEEN)
-        {
-            /* Go back to sending INFO0a until we get a clean INFO0c */
-            info0_baud_init(s);
-        }
         /*endif*/
         break;
     case V34_TX_STAGE_FIRST_NOT_A:
         /* Send phase reversed pure tone until we see another phase reversal */
+        /* The far end sent INFO0 again without acknowledging ours (V.34/11.2.1.1.1,
+           11.2.1.2.1): it never got ours, so it will not answer our tone. Send it again. */
+        if (fdx_info0_again(s))
+            break;
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_REVERSAL_1)
         {
             /* Second reversal seen - wait 40+=1ms */
@@ -1751,21 +1787,23 @@ static complex_sig_t get_initial_fdx_b_not_b_baud(v34_state_t *s)
     {
     case V34_TX_STAGE_FIRST_B:
         /* Send pure tone (V.34/11.2.1.1.1) */
+        /* Go back to sending INFO0c until we get a clean INFO0a, if need be */
+        if (fdx_info0_again(s))
+            break;
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_INFO0_OK)
         {
             s->tx.stage = V34_TX_STAGE_FIRST_B_INFO_SEEN;
-        }
-        else if (s->rx.received_event == V34_EVENT_INFO0_BAD
-                 ||
-                 s->rx.received_event == V34_EVENT_TONE_SEEN)
-        {
-            /* Go back to sending INFO0c until we get a clean INFO0a */
-            info0_baud_init(s);
         }
         /*endif*/
         break;
     case V34_TX_STAGE_FIRST_B_INFO_SEEN:
         /* Continue sending pure tone (V.34/11.2.1.1.1) */
+        /* The far end sent INFO0 again without acknowledging ours (V.34/11.2.1.1.1,
+           11.2.1.2.1): it never got ours, so it will not answer our tone. Send it again. */
+        if (fdx_info0_again(s))
+            break;
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_REVERSAL_1)
         {
             /* First reversal seen - continue sending pure tone for 40+-1ms */

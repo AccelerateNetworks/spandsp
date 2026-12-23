@@ -1634,9 +1634,7 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
         if (s->bit_count++ == s->target_bits)
         {
 #if defined(V34_TEST_HOOKS)
-            if (!s->duplex
-                &&
-                s->crc == 0
+            if (s->crc == 0
                 &&
                 (s->test_bad_info0 & ((s->calling_party)  ?  1  :  2))
                 &&
@@ -1673,7 +1671,7 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                     s->stage = (s->calling_party)  ?   V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
                     s->received_event = V34_EVENT_INFO0_OK;
                     s->hdx_info0_seen = true;
-                    if (!s->duplex  &&  ++s->hdx_info0_count >= 2  &&  !s->info0_acknowledgement)
+                    if (++s->hdx_info0_count >= 2  &&  !s->info0_acknowledgement)
                     {
                         /* V.34/12.2.1.3.1, 12.2.1.4.1, 12.2.2.3.1, 12.2.2.4.1: INFO0 again,
                            not acknowledging ours, so the far end did not get ours */
@@ -5305,8 +5303,9 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     /* V34_TEST_REJECT_TRN=n: the half-duplex recipient treats its first n TRNs as
        unsatisfactory (V.34/12.3.3) */
     s->rx.test_trn_rejects = (getenv("V34_TEST_REJECT_TRN"))  ?  atoi(getenv("V34_TEST_REJECT_TRN"))  :  0;
-    /* V34_TEST_BAD_INFO0=caller|answerer|both: that half-duplex modem fails the CRC of the
-       first INFO0 it receives, so phase 2 has to recover (V.34/12.2.1.3.1, 12.2.1.4.1) */
+    /* V34_TEST_BAD_INFO0=caller|answerer|both: that modem fails the CRC of the first INFO0
+       it receives, so phase 2 has to recover (V.34/11.2.1.1.1, 11.2.1.2.1 in full duplex,
+       12.2.1.3.1, 12.2.1.4.1 in half duplex) */
     s->rx.test_bad_info0 = 0;
     s->rx.test_info0_corrupted = false;
     if (getenv("V34_TEST_BAD_INFO0"))
