@@ -2002,10 +2002,22 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
             break;
         }
         /*endif*/
-        if (++s->tx.tone_duration == 1200)
+        if (++s->tx.tone_duration >= 1200
+            &&
+            s->rx.received_event == V34_EVENT_TONE_SEEN
+            &&
+            (s->rx.bit_count == 0  ||  !s->rx.signal_present))
         {
-            /* TODO: V.34/12.2.1.3 and 12.2.2.3 recovery */
-            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - INFOh not received after 2s\n");
+            /* V.34/12.2.1.3.4 and 12.2.2.4.4: INFOh has not come within 2s of our tone. Keep
+               sending the tone, and look for the recipient's tone again. INFOh follows it
+               (the recipient sends it again after 12.3.3, or after 12.2.1.4.3 and 12.2.2.3.3).
+               Wait for a gap between info frames, so as not to cut one that is arriving. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - INFOh not received after 2s, looking for the recipient's tone again\n");
+            s->rx.received_event = V34_EVENT_REVERSAL_1;
+            s->rx.stage = V34_RX_STAGE_INFOH;
+            s->rx.persistence1 = 0;
+            s->rx.persistence2 = 0;
+            s->tx.tone_duration = 0;
         }
         /*endif*/
         break;
