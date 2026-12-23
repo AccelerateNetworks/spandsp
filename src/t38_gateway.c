@@ -258,6 +258,8 @@ enum
 #define GW_V34_CM_WAIT_MS           4000
 #define GW_V34_JM_WAIT_MS           3000
 #define GW_V34_ONES_FOR_PRIMARY     40
+#define GW_V34_REPEAT_UNANSWERED_MS 3500
+#define GW_V34_REPEAT_AFTER_ANSWER_MS   2000
 
 static bool v34_relay_possible(t38_gateway_state_t *s)
 {
@@ -623,6 +625,82 @@ static void v34_gw_tidy_queue(t38_gateway_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+static bool v34_gw_drop_repeat(t38_gateway_state_t *s, t38_gateway_hdlc_buf_t *b)
+{
+    t38_gateway_v34_state_t *g;
+    bool final;
+
+    /* The T.38 side repeats a command when its T4 runs out. Through the gateway the audio
+       side's answer can take longer than that: the audio modems turn the line around, and
+       at a lower audio rate the image backs up. The V.34 control channel is full duplex, so
+       a repeat reaches the audio side after it has answered, or while it is answering, and
+       it answers twice. The T.38 side then sees an answer it does not expect. Drop a
+       message which starts like the last one, if the audio side has sent nothing since that
+       one went (it is still working on it), or if it is a phase B message the audio side has
+       only just answered. A repeat after that goes through, in case the first was really
+       lost. */
+    g = &s->core.v34;
+    final = (b->len >= 2  &&  (b->buf[1] & 0x10));
+    if (g->dropping)
+    {
+        /* The rest of a repeated message */
+        if (final)
+            g->dropping = false;
+        /*endif*/
+        v34_gw_consume_frame(s);
+        return true;
+    }
+    /*endif*/
+    if (g->last_first_len <= 0  ||  b->len != g->last_first_len  ||  memcmp(b->buf, g->last_first, b->len) != 0)
+        return false;
+    /*endif*/
+    if (g->answered)
+    {
+        /* Only the phase B messages (DIS, DTC, DCS and the frames before them) are repeated
+           this way. A response (MCF, CFR...), or a PPS after PPR, can rightly be the same
+           as the last one. */
+        switch (b->buf[2])
+        {
+        case T30_NSF:
+        case T30_CSI:
+        case T30_DIS:
+        case T30_NSC:
+        case T30_CIG:
+        case T30_DTC:
+        case T30_TSI:
+        case T30_TSI | 1:
+        case T30_NSS:
+        case T30_NSS | 1:
+        case T30_DCS:
+        case T30_DCS | 1:
+            break;
+        default:
+            return false;
+        }
+        /*endswitch*/
+        if (g->samples - g->answer_time >= milliseconds_to_samples(GW_V34_REPEAT_AFTER_ANSWER_MS))
+            return false;
+        /*endif*/
+    }
+    else
+    {
+        if (g->samples - g->last_first_time >= milliseconds_to_samples(GW_V34_REPEAT_UNANSWERED_MS))
+            return false;
+        /*endif*/
+    }
+    /*endif*/
+    span_log(&s->logging,
+             SPAN_LOG_FLOW,
+             "V34GW: dropped a repeated %s message from T.38. The audio side %s\n",
+             t30_frametype(b->buf[2]),
+             (g->answered)  ?  "has just answered it"  :  "is still answering it");
+    g->repeats_dropped++;
+    g->dropping = !final;
+    v34_gw_consume_frame(s);
+    return true;
+}
+/*- End of function --------------------------------------------------------*/
+
 static void v34_gw_next_frame(t38_gateway_state_t *s)
 {
     t38_gateway_v34_state_t *g;
@@ -635,6 +713,23 @@ static void v34_gw_next_frame(t38_gateway_state_t *s)
     /*endif*/
     if (channel == g->tx_channel)
     {
+        if (channel == GW_CH_CC)
+        {
+            if (!g->in_group)
+            {
+                if (v34_gw_drop_repeat(s, b))
+                    return;
+                /*endif*/
+                /* The first frame of a message. Remember it, to spot a repeat. */
+                memcpy(g->last_first, b->buf, b->len);
+                g->last_first_len = b->len;
+                g->last_first_time = g->samples;
+                g->answered = false;
+            }
+            /*endif*/
+            g->in_group = !(b->len >= 2  &&  (b->buf[1] & 0x10));
+        }
+        /*endif*/
         hdlc_tx_frame(&g->hdlc_tx, b->buf, b->len);
         if ((b->flags & HDLC_FLAG_CORRUPT_CRC))
             hdlc_tx_corrupt_frame(&g->hdlc_tx);
@@ -783,11 +878,15 @@ static void v34_gw_put_bit(void *user_data, int bit)
             /* The control channel is up (E seen), at the start or after a resync */
             g->far_quiet = false;
             if (!g->cc_up)
-            {
                 g->cc_up = true;
-                span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: audio control channel up, primary channel %dbps\n", v34_gw_audio_rate(s));
-            }
             /*endif*/
+            span_log(&s->logging,
+                     SPAN_LOG_FLOW,
+                     "V34GW: audio control channel up, primary channel %dbps (in use %d, our MPh %d, far MPh %d)\n",
+                     v34_gw_audio_rate(s),
+                     2400*v->rx.hdx_rate_in_use,
+                     2400*v->rx.local_mph.max_data_rate,
+                     2400*v->rx.mph.max_data_rate);
             if (g->rx_pri  ||  g->rx_channel != GW_CH_CC)
             {
                 g->rx_pri = false;
@@ -1203,6 +1302,7 @@ static bool v34_gw_tx(t38_gateway_state_t *s, int16_t amp[], int max_len, int *l
 
     g = &s->core.v34;
     v34_gw_check(s);
+    g->samples += max_len;
     len = 0;
     switch (g->phase)
     {
@@ -1751,6 +1851,12 @@ static void monitor_control_messages(t38_gateway_state_t *s,
 #if defined(SPANDSP_SUPPORT_V34)
     if (s->core.v34.phase == GW_V34_ACTIVE)
     {
+        if (from_modem)
+        {
+            s->core.v34.answered = true;
+            s->core.v34.answer_time = s->core.v34.samples;
+        }
+        /*endif*/
         /* V.34 has no TCF, and its own receiver. Only count the pages. */
         switch (buf[2] & 0xFE)
         {

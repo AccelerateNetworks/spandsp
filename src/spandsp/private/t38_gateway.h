@@ -195,6 +195,24 @@ typedef struct
     int last8;
     /*! \brief The rate the audio V.34 modem started with */
     int start_rate;
+    /*! \brief Samples sent to the audio side, as a clock */
+    int64_t samples;
+    /*! \brief The first frame of the last message from T.38 to the audio side */
+    uint8_t last_first[T38_MAX_HDLC_LEN];
+    /*! \brief Its length */
+    int last_first_len;
+    /*! \brief When it went */
+    int64_t last_first_time;
+    /*! \brief True while the rest of a repeated message is dropped */
+    bool dropping;
+    /*! \brief True once the audio side has sent a frame since */
+    bool answered;
+    /*! \brief When the audio side last sent a frame */
+    int64_t answer_time;
+    /*! \brief True while the frames of a message from T.38 go to the audio side */
+    bool in_group;
+    /*! \brief Repeated messages from T.38 dropped */
+    int repeats_dropped;
     /*! \brief Frames relayed: [0] T.38 to audio, [1] audio to T.38; [x][0] control, [x][1] primary */
     int frames[2][2];
 } t38_gateway_v34_state_t;
