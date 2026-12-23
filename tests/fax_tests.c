@@ -1754,6 +1754,14 @@ int main(int argc, char *argv[])
                 if (clock_offset_ppm != 0.0)
                     clock_skew_process(&clock_skew[i], chain[i].path.audio_out_buf->amp, chain[i].path.audio_out_buf->len);
                 /*endif*/
+                /* The gateways audio output gets the same line noise as a FAX terminals */
+                if (chain[i].awgn_state)
+                {
+                    for (j = 0;  j < chain[i].path.audio_out_buf->len;  j++)
+                        chain[i].path.audio_out_buf->amp[j] = ((int16_t) (chain[i].path.audio_out_buf->amp[j]*signal_scaling)) + awgn(chain[i].awgn_state);
+                    /*endfor*/
+                }
+                /*endif*/
                 if (feedback_audio)
                 {
                     for (j = 0;  j < chain[i].path.audio_out_buf->len;  j++)
