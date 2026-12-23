@@ -500,6 +500,27 @@ static void prepare_infoh(v34_state_t *s)
     s->tx.infoh.preemphasis_filter = 0;
     /* TODO: choose the symbol rate from the line probing results */
     s->tx.infoh.baud_rate = s->tx.baud_rate;
+    if (s->tx.hdx_p3_retries >= 2)
+    {
+        static const int lower[] = {V34_BAUD_RATE_3200, V34_BAUD_RATE_3000, V34_BAUD_RATE_2400};
+        int i;
+
+        /* Phase 3 has failed more than once (V.34/12.3.3). Ask for a lower symbol rate
+           each time, one the source says it can do, in case the line cannot carry this
+           one. */
+        for (i = (s->tx.hdx_p3_retries - 2 < 2)  ?  s->tx.hdx_p3_retries - 2  :  2;  i < 3;  i++)
+        {
+            if (lower[i] < s->tx.baud_rate  &&  s->rx.far_capabilities.support_baud_rate_low_carrier[lower[i]])
+            {
+                s->tx.infoh.baud_rate = lower[i];
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - phase 3 failed %d times, asking for %d baud\n", s->tx.hdx_p3_retries, baud_rate_parameters[lower[i]].baud_rate);
+                break;
+            }
+            /*endif*/
+        }
+        /*endfor*/
+    }
+    /*endif*/
     s->tx.infoh.trn16 = s->tx.infoh_request_trn16;
 }
 /*- End of function --------------------------------------------------------*/
