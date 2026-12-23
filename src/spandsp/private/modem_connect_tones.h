@@ -101,6 +101,14 @@ struct modem_connect_tones_rx_state_s
     int tone_cycle_duration;
     /*! \brief A count of the number of good cycles of tone reversal seen. */
     int good_cycles;
+    /*! \brief Samples of low energy seen while an answer tone is in progress */
+    int dropout;
+    /*! \brief True to report ANSam as soon as its 15Hz AM is seen, without waiting for phase reversals */
+    bool fast_ansam;
+    /*! \brief Samples of answer tone heard so far */
+    int tone_samples;
+    /*! \brief Samples since the answer tone test last passed */
+    int tone_off_samples;
     /*! \brief The confirmed tone code. */
     int hit;
     /*! \brief A V.21 FSK modem context used when searching for FAX preamble. */

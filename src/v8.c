@@ -952,12 +952,19 @@ static void handle_calling_modem_connect_tone(v8_state_t *s, int tone)
     span_log(&s->logging, SPAN_LOG_FLOW, "'%s' recognised\n", modem_connect_tone_to_str(tone));
     if (tone == MODEM_CONNECT_TONES_ANSAM
         ||
-        tone == MODEM_CONNECT_TONES_ANSAM_PR)
+        tone == MODEM_CONNECT_TONES_ANSAM_PR
+        ||
+        (s->cm_on_answer_tone  &&  (tone == MODEM_CONNECT_TONES_ANS  ||  tone == MODEM_CONNECT_TONES_ANS_PR)))
     {
+        if (tone == MODEM_CONNECT_TONES_ANS  ||  tone == MODEM_CONNECT_TONES_ANS_PR)
+            span_log(&s->logging, SPAN_LOG_FLOW, "V.34 first: sending CM after plain answer tone\n");
+        /*endif*/
         /* Set the Te interval. The spec. says 500ms is the minimum,
-           but gives reasons why 1 second is a better value (V.8/8.1.1). */
+           but gives reasons why 1 second is a better value (V.8/8.1.1). The 1s is
+           for V.25 echo canceller disabling. A FAX answerer may end ANSam after
+           3.8s or less, so the fast mode uses the minimum. */
         s->state = V8_HEARD_ANSAM;
-        s->ci_timer = milliseconds_to_samples(2*Te_TIMEOUT);
+        s->ci_timer = milliseconds_to_samples((s->fast_answer_tone)  ?  Te_TIMEOUT  :  2*Te_TIMEOUT);
         s->negotiation_timer = milliseconds_to_samples(5000);
         v8_decode_init(s);
     }
@@ -1010,6 +1017,14 @@ static void handle_answering_modem_connect_tone(v8_state_t *s, int tone)
         report_event(s);
     }
     /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(void) v8_set_fast_answer_tone(v8_state_t *s, bool fast, bool cm_on_ans)
+{
+    s->fast_answer_tone = fast;
+    s->cm_on_answer_tone = cm_on_ans;
+    modem_connect_tones_rx_set_fast_ansam(&s->ansam_rx, fast);
 }
 /*- End of function --------------------------------------------------------*/
 

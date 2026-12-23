@@ -547,6 +547,11 @@ static void v8_begin(fax_state_t *s)
     s->v8_v21_listen = false;
     if (s->t30.calling_party)
     {
+        /* Recognise ANSam quickly and use the minimum Te, so CM starts while a short FAX
+           ANSam is still on. SPANDSP_V8_SLOW_ANSAM restores the old timing for tests. */
+        v8_set_fast_answer_tone(&s->v8,
+                                getenv("SPANDSP_V8_SLOW_ANSAM") == NULL,
+                                s->v8_cm_on_ans  ||  getenv("SPANDSP_V8_CM_ON_ANS") != NULL);
         hdlc_rx_init(&s->modems.hdlc_rx, false, true, HDLC_FRAMING_OK_THRESHOLD, fax_modems_hdlc_accept, &s->modems);
         fax_modems_start_slow_modem(&s->modems, FAX_MODEM_V21_RX);
         s->v8_v21_listen = true;
@@ -611,7 +616,11 @@ SPAN_DECLARE(int) fax_rx(fax_state_t *s, int16_t *amp, int len)
     /*endif*/
     if (s->v34_phase == FAX_V34_V8  ||  (s->v34_phase == FAX_V34_ACTIVE  &&  !s->v8_tx_done))
     {
-        if (s->v34_phase == FAX_V34_V8  &&  s->v8_v21_listen  &&  s->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_NONE)
+        if (s->v34_phase == FAX_V34_V8
+            &&
+            s->v8_v21_listen
+            &&
+            (s->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_NONE  ||  s->v8.fast_answer_tone))
         {
             /* The calling side also listens for V.21, in case the far end is a FAX machine
                whose CED we missed. HDLC from it makes us drop V.8. */
@@ -1048,6 +1057,12 @@ not_v34:
     /*endswitch*/
     t->tx_bit_rate = bit_rate;
     t->current_tx_type = type;
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(void) fax_set_v8_cm_on_answer_tone(fax_state_t *s, bool on)
+{
+    s->v8_cm_on_ans = on;
 }
 /*- End of function --------------------------------------------------------*/
 

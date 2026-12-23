@@ -85,6 +85,8 @@ struct fax_state_s
     int last_tx_type[4];
     /*! \brief Probe mode (lab survey only): stop after JM, without CJ or V.34 */
     bool v8_probe;
+    /*! \brief True to send CM after plain ANS too (V.34 first) */
+    bool v8_cm_on_ans;
 #endif
 
     /*! \brief Error and flow logging control */

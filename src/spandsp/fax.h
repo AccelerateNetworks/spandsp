@@ -81,6 +81,14 @@ SPAN_DECLARE(int) fax_tx(fax_state_t *s, int16_t *amp, int max_len);
 */
 SPAN_DECLARE(void) fax_set_transmit_on_idle(fax_state_t *s, int transmit_on_idle);
 
+/*! \brief V.34 first: as the calling side, send CM after plain ANS (CED) as well as after ANSam,
+           and fall back to T.30 as soon as V.21 HDLC (DIS) is heard. Outside V.8, which sends CM
+           after ANSam only. Also set by the environment variable SPANDSP_V8_CM_ON_ANS.
+    \param s The FAX context.
+    \param on True to enable. */
+#define SPANDSP_HAS_V8_CM_ON_ANS 1
+SPAN_DECLARE(void) fax_set_v8_cm_on_answer_tone(fax_state_t *s, bool on);
+
 /*! Select whether talker echo protection tone will be sent for the image modems.
     \brief Select whether TEP will be sent for the image modems.
     \param s The FAX context.
