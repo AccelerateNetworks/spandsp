@@ -4195,7 +4195,11 @@ static void pri_s_search(v34_rx_state_t *s, int half, const complexf_t *z)
             inst = d2.re/m2;
         /*endif*/
         s->pri_s_metric[half] += (inst - s->pri_s_metric[half])*0.1f;
-        if (s->signal_present  &&  s->pri_s_metric[half] > 0.8f)
+        /* Before the equalizer has trained, line distortion holds the metric for a
+           clean S below 1. On a band limited line at 3200 baud (v34_tests -m 3) it sat at
+           0.77 all through S, so 0.8 never saw it. The other half symbol and the tones
+           before S read near 0 or below, and 32 symbols in a row are still needed. */
+        if (s->signal_present  &&  s->pri_s_metric[half] > 0.65f)
         {
             if (++s->pri_s_count[half] >= PRI_S_DETECT_SYMBOLS
                 &&
