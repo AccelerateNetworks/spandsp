@@ -175,9 +175,19 @@ static void v34_fallback(fax_state_t *s)
     t30_set_v34_mode(&s->t30, false);
     /* V.8 has failed or been skipped, so DIS must not invite a CI */
     t30_set_v8_offered(&s->t30, false);
-    s->modems.current_rx_type = -1;
     s->modems.current_tx_type = -1;
-    fax_set_rx_type(s, s->last_rx_type[0], s->last_rx_type[1], s->last_rx_type[2], s->last_rx_type[3]);
+    if (s->v8_v21_listen  &&  s->last_rx_type[0] == T30_MODEM_V21)
+    {
+        /* The V.21 receiver is already running. Restarting it could lose a frame. */
+        s->modems.current_rx_type = T30_MODEM_V21;
+    }
+    else
+    {
+        s->modems.current_rx_type = -1;
+        fax_set_rx_type(s, s->last_rx_type[0], s->last_rx_type[1], s->last_rx_type[2], s->last_rx_type[3]);
+    }
+    /*endif*/
+    s->v8_v21_listen = false;
     if (s->last_tx_type[0] == T30_MODEM_CED)
     {
         /* ANSam has already served as CED */
@@ -272,9 +282,15 @@ static int v34_get_bit(void *user_data)
         /* T.30 Annex F: ones on the control channel, until the recipient is quiet, and
            we have sent at least 40 */
         s->v34_ones_sent++;
-        if (s->v34_far_quiet  &&  s->v34_ones_sent >= 40)
+        if ((s->v34_far_quiet  &&  s->v34_ones_sent >= 40)  ||  s->v34_ones_sent >= 4000)
         {
-            span_log(&s->logging, SPAN_LOG_FLOW, "V.34 recipient quiet after %d ones. Starting the primary channel\n", s->v34_ones_sent);
+            /* On a noisy line the recipient's control channel may never be seen to stop.
+               It stops within a second or so of hearing our ones, so after a few seconds
+               go on anyway. */
+            span_log(&s->logging,
+                     SPAN_LOG_FLOW,
+                     (s->v34_far_quiet)  ?  "V.34 recipient quiet after %d ones. Starting the primary channel\n"  :  "V.34 recipient not heard to stop after %d ones. Starting the primary channel anyway\n",
+                     s->v34_ones_sent);
             s->v34_send_ones = false;
             /* Nothing more goes on the control channel. T.30's image frames wait for the
                primary channel. */
@@ -395,10 +411,12 @@ static void v34_start(fax_state_t *s, bool source)
     v = &s->modems.fast_modems.v34;
     v34_init(v, baud_rate, bit_rate, s->t30.calling_party, false, v34_get_bit, s, v34_put_bit, s);
     span_log_set_level(v34_get_logging_state(v), span_log_get_level(&s->logging));
+    span_log_set_tag(v34_get_logging_state(v), (source)  ?  "V.34 source"  :  "V.34 recipient");
     span_log_set_message_handler(v34_get_logging_state(v), s->logging.span_message, s->logging.user_data);
     v34_half_duplex_change_mode(v, (source)  ?  V34_HALF_DUPLEX_SOURCE  :  V34_HALF_DUPLEX_RECIPIENT);
     s->modems.fast_modem = -1;
     s->v34_source = source;
+    s->v8_v21_listen = false;
     s->v34_cc_up = false;
     s->v34_send_ones = false;
     s->v34_hold_hdlc = false;
@@ -413,6 +431,27 @@ static void v34_start(fax_state_t *s, bool source)
     hdlc_rx_init(&s->modems.hdlc_rx, false, true, 2, fax_modems_hdlc_accept, &s->modems);
     s->v34_phase = FAX_V34_ACTIVE;
     t30_set_v34_mode(&s->t30, true);
+}
+/*- End of function --------------------------------------------------------*/
+#endif
+
+#if defined(SPANDSP_SUPPORT_V34)
+static void fax_hdlc_accept(void *user_data, const uint8_t *msg, int len, int ok)
+{
+    fax_state_t *s;
+
+    s = span_container_of((t30_state_t *) user_data, fax_state_t, t30);
+    if (s->v34_phase == FAX_V34_V8
+        &&
+        s->v8_v21_listen
+        &&
+        (len >= 0  ||  len == SIG_STATUS_FRAMING_OK))
+    {
+        span_log(&s->logging, SPAN_LOG_FLOW, "V.21 HDLC heard during V.8\n");
+        v34_fallback(s);
+    }
+    /*endif*/
+    t30_hdlc_accept(user_data, msg, len, ok);
 }
 /*- End of function --------------------------------------------------------*/
 #endif
@@ -499,10 +538,18 @@ static void v8_begin(fax_state_t *s)
     span_log_set_level(v8_get_logging_state(&s->v8), span_log_get_level(&s->logging));
     span_log_set_message_handler(v8_get_logging_state(&s->v8), s->logging.span_message, s->logging.user_data);
     s->v8_tx_done = false;
-    s->v8_wait_samples = 0;
     /* Lab survey only: SPANDSP_V8_PROBE stops the calling side after JM, before CJ */
     s->v8_probe = (getenv("SPANDSP_V8_PROBE") != NULL  &&  s->t30.calling_party);
     s->v34_phase = FAX_V34_V8;
+    s->v8_wait_samples = 0;
+    s->v8_v21_listen = false;
+    if (s->t30.calling_party)
+    {
+        hdlc_rx_init(&s->modems.hdlc_rx, false, true, HDLC_FRAMING_OK_THRESHOLD, fax_modems_hdlc_accept, &s->modems);
+        fax_modems_start_slow_modem(&s->modems, FAX_MODEM_V21_RX);
+        s->v8_v21_listen = true;
+    }
+    /*endif*/
     span_log(&s->logging, SPAN_LOG_FLOW, "Starting V.8, offering V.34 half-duplex\n");
 }
 /*- End of function --------------------------------------------------------*/
@@ -528,20 +575,6 @@ static void v8_caller_checks(fax_state_t *s, int len)
         v8_log_supported_modulations(&s->v8, s->v8.result.jm_cm.modulations);
         v34_fallback(s);
         return;
-    }
-    /*endif*/
-    /* A calling FAX machine waits for ANSam. If no modem connect tone at all has been
-       heard after 5s (e.g. the answerer goes straight to V.21), stop waiting, or the
-       V.21 DIS would never be heard. */
-    if (s->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_NONE)
-    {
-        s->v8_wait_samples += len;
-        if (s->v8_wait_samples >= milliseconds_to_samples(5000))
-        {
-            span_log(&s->logging, SPAN_LOG_FLOW, "%sNo modem connect tone after 5s. Giving up on V.8\n", (s->v8_probe)  ?  "V8PROBE: "  :  "");
-            v34_fallback(s);
-        }
-        /*endif*/
     }
     /*endif*/
 }
@@ -576,7 +609,34 @@ SPAN_DECLARE(int) fax_rx(fax_state_t *s, int16_t *amp, int len)
     /*endif*/
     if (s->v34_phase == FAX_V34_V8  ||  (s->v34_phase == FAX_V34_ACTIVE  &&  !s->v8_tx_done))
     {
+        if (s->v34_phase == FAX_V34_V8  &&  s->v8_v21_listen  &&  s->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_NONE)
+        {
+            /* The calling side also listens for V.21, in case the far end is a FAX machine
+               whose CED we missed. HDLC from it makes us drop V.8. */
+            s->modems.rx_handler(s->modems.rx_user_data, amp, len);
+            if (s->v34_phase != FAX_V34_V8)
+            {
+                t30_timer_update(&s->t30, len);
+                return 0;
+            }
+            /*endif*/
+        }
+        /*endif*/
         v8_rx(&s->v8, amp, len);
+        if (s->v34_phase == FAX_V34_V8
+            &&
+            s->t30.calling_party
+            &&
+            s->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_NONE
+            &&
+            (s->v8_wait_samples += len) >= milliseconds_to_samples(6000))
+        {
+            /* No answer tone was heard. A V.8 answerer gives up on CM by now, and sends
+               DIS with V.21. So does a FAX machine whose CED we missed. Listen for it. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "No V.8 answer tone heard\n");
+            v34_fallback(s);
+        }
+        /*endif*/
         t30_timer_update(&s->t30, len);
         if (s->v34_phase == FAX_V34_V8)
             v8_caller_checks(s, len);
@@ -865,6 +925,12 @@ static void fax_set_tx_type(void *user_data, int type, int bit_rate, int short_t
                         s->v34_hold_hdlc = true;
                     /*endif*/
                 }
+                else if (!s->v34_source)
+                {
+                    /* If the recipient is quiet, waiting for a primary channel which has
+                       not come, this retrains the control channel so the frame can go */
+                    v34_half_duplex_change_mode(&s->modems.fast_modems.v34, V34_HALF_DUPLEX_CONTROL_CHANNEL);
+                }
                 /*endif*/
                 break;
             case T30_MODEM_V17:
@@ -1091,7 +1157,11 @@ SPAN_DECLARE(fax_state_t *) fax_init(fax_state_t *s, bool calling_party)
     span_log_set_protocol(&s->logging, "FAX");
     fax_modems_init(&s->modems,
                     false,
+#if defined(SPANDSP_SUPPORT_V34)
+                    fax_hdlc_accept,
+#else
                     t30_hdlc_accept,
+#endif
                     hdlc_underflow_handler,
                     t30_non_ecm_put_bit,
                     t30_non_ecm_get_bit,

@@ -46,6 +46,10 @@ struct fax_state_s
     int v34_phase;
     /*! \brief True once V.8 has finished sending */
     bool v8_tx_done;
+    /*! \brief Samples the calling side has waited in V.8 for the answer tone */
+    int v8_wait_samples;
+    /*! \brief True while the calling side listens for V.21 during V.8 */
+    bool v8_v21_listen;
     /*! \brief True if we are the V.34 half-duplex source, which sends the image */
     bool v34_source;
     /*! \brief True once the control channel has first come up */
@@ -79,8 +83,6 @@ struct fax_state_s
     /*! \brief The last modem types T.30 asked for, to replay if V.8 does not lead to V.34 */
     int last_rx_type[4];
     int last_tx_type[4];
-    /*! \brief Samples the calling side has spent in V.8 without hearing a modem connect tone */
-    int v8_wait_samples;
     /*! \brief Probe mode (lab survey only): stop after JM, without CJ or V.34 */
     bool v8_probe;
 #endif

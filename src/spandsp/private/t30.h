@@ -170,6 +170,13 @@ struct t30_state_s
     int phase;
     /*! \brief The T.30 phase to change to when the current phase ends. */
     int next_phase;
+    /*! \brief Samples left to wait for the far end's carrier to drop, before going on to
+               next_phase anyway */
+    int queued_phase_timer;
+    /*! \brief V.34: FCD frames received, and T2 restarts made without a new one */
+    int v34_fcd_count;
+    int v34_fcd_count_at_t2;
+    int v34_t2_restarts;
     /*! \brief The current state of the T.30 state machine. */
     int state;
     /*! \brief The step in sending a sequence of HDLC frames. */

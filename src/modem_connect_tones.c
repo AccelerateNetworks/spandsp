@@ -527,6 +527,10 @@ SPAN_DECLARE(int) modem_connect_tones_rx(modem_connect_tones_rx_state_t *s,
     float v1;
     float famp;
     float filtered;
+    float nb_dev;
+    bool noisy;
+    bool tone_test;
+    bool off_test;
 
     switch (s->tone_type)
     {
@@ -616,6 +620,32 @@ SPAN_DECLARE(int) modem_connect_tones_rx(modem_connect_tones_rx_state_t *s,
                blip every time the phase reverses. */
             s->channel_level += ((abs(amp[i]) - s->channel_level) >> 5);
             s->notch_level += ((abs(notched) - s->notch_level) >> 4);
+            {
+                float re;
+                float env;
+
+                /* A complex resonator at 2100Hz, about 100Hz wide. On a noisy line it finds
+                   the tone where the notch test cannot, as it looks at so much less of the
+                   noise. Its output is scaled so a pure tone of amplitude A gives A/2,
+                   against A*2/pi for channel_level. The phase reversals show as dips in it. */
+                float im;
+
+                re = 0.96f*(s->nb_re*-0.07845910f - s->nb_im*0.99691733f) + amp[i];
+                im = 0.96f*(s->nb_re*0.99691733f + s->nb_im*-0.07845910f);
+                /* The phase step from one output to the next gives the tone's frequency */
+                s->nb_dre += (re*s->nb_re + im*s->nb_im - s->nb_dre)*(1.0f/32.0f);
+                s->nb_dim += (im*s->nb_re - re*s->nb_im - s->nb_dim)*(1.0f/32.0f);
+                s->nb_re = re;
+                s->nb_im = im;
+                env = 0.04f*sqrtf(s->nb_re*s->nb_re + s->nb_im*s->nb_im);
+                s->nb_level += (env - s->nb_level)*(1.0f/32.0f);
+                /* The 15Hz AM, from the resonator's envelope */
+                v1 = env + 1.996667f*s->z15env_1 - 0.9968004f*s->z15env_2;
+                filtered = 0.001599787f*(v1 - s->z15env_2);
+                s->z15env_2 = s->z15env_1;
+                s->z15env_1 = v1;
+                s->am_env_level += fabsf(filtered) - s->am_env_level*(1.0f/256.0f);
+            }
             /* This should cut off at about -43dBm0 */
             if (s->channel_level <= 70)
             {
@@ -630,9 +660,32 @@ SPAN_DECLARE(int) modem_connect_tones_rx(modem_connect_tones_rx_state_t *s,
                 continue;
             }
             /*endif*/
-            /* There is adequate energy in the channel. Is it mostly at 2100Hz? */
+            /* There is adequate energy in the channel. Is it mostly at 2100Hz? Either the
+               notch takes nearly all of it, or, on a noisy line, the narrow resonator finds
+               a strong tone and the notch still takes most of the energy. */
             s->tone_cycle_duration++;
-            if (s->notch_level*6 < s->channel_level)
+            /* On a clean line, the notch test decides, as it always has. On a line too
+               noisy for that, the resonator decides. It needs a strong tone within 50Hz
+               of 2100Hz, and sees a phase reversal as a dip, or a jump in frequency. */
+            s->notch_slow += (s->notch_level - s->notch_slow)*(1.0f/512.0f);
+            noisy = (s->notch_slow*8.0f >= s->channel_level);
+            nb_dev = fabsf(atan2f(s->nb_dim, s->nb_dre) - 2.0f*3.14159265f*2100.0f/SAMPLE_RATE);
+            if (noisy)
+            {
+                tone_test = (s->nb_level*10.0f > s->channel_level*6.0f
+                             &&
+                             s->notch_level*3 < s->channel_level
+                             &&
+                             nb_dev < 2.0f*3.14159265f*50.0f/SAMPLE_RATE);
+                off_test = (s->nb_level*2.0f < s->channel_level  ||  nb_dev > 2.0f*3.14159265f*150.0f/SAMPLE_RATE);
+            }
+            else
+            {
+                tone_test = (s->notch_level*6 < s->channel_level);
+                off_test = (s->notch_level*5 > s->channel_level);
+            }
+            /*endif*/
+            if (tone_test)
             {
                 /* The notch test says yes, so we have the tone. */
                 /* We should get a kick from the notch filter every 450+-25ms, as the phase reverses, for an
@@ -644,7 +697,7 @@ SPAN_DECLARE(int) modem_connect_tones_rx(modem_connect_tones_rx_state_t *s,
                         if (++s->good_cycles == 3)
                         {
                             report_tone_state(s,
-                                              (s->am_level*15/256 > s->channel_level)  ?  MODEM_CONNECT_TONES_ANSAM_PR  :  MODEM_CONNECT_TONES_ANS_PR,
+                                              ((noisy)  ?  (s->am_env_level*15.0f/256.0f > s->nb_level)  :  (s->am_level*15/256 > s->channel_level))  ?  MODEM_CONNECT_TONES_ANSAM_PR  :  MODEM_CONNECT_TONES_ANS_PR,
                                               lfastrintf(((s->channel_level == 0)  ?  (-96.329f + DBM0_MAX_POWER)  :  amplitude_ratio_to_db(s->channel_level/32768.0f)) + DBM0_MAX_POWER + 0.8f));
                         }
                         /*endif*/
@@ -664,7 +717,7 @@ SPAN_DECLARE(int) modem_connect_tones_rx(modem_connect_tones_rx_state_t *s,
                         if (s->tone_present == MODEM_CONNECT_TONES_NONE)
                         {
                             report_tone_state(s,
-                                              (s->am_level*15/256 > s->channel_level)  ?  MODEM_CONNECT_TONES_ANSAM  :  MODEM_CONNECT_TONES_ANS,
+                                              ((noisy)  ?  (s->am_env_level*15.0f/256.0f > s->nb_level)  :  (s->am_level*15/256 > s->channel_level))  ?  MODEM_CONNECT_TONES_ANSAM  :  MODEM_CONNECT_TONES_ANS,
                                               lfastrintf(((s->channel_level == 0)  ?  (-96.329f + DBM0_MAX_POWER)  :  amplitude_ratio_to_db(s->channel_level/32768.0f)) + DBM0_MAX_POWER + 0.8f));
                         }
                         /*endif*/
@@ -676,7 +729,7 @@ SPAN_DECLARE(int) modem_connect_tones_rx(modem_connect_tones_rx_state_t *s,
                 /*endif*/
                 s->tone_on = true;
             }
-            else if (s->notch_level*5 > s->channel_level)
+            else if (off_test)
             {
                 if (s->tone_present == MODEM_CONNECT_TONES_ANS)
                 {
@@ -867,6 +920,15 @@ SPAN_DECLARE(modem_connect_tones_rx_state_t *) modem_connect_tones_rx_init(modem
     s->znotch_2 = 0.0f;
     s->z15hz_1 = 0.0f;
     s->z15hz_2 = 0.0f;
+    s->nb_re = 0.0f;
+    s->nb_im = 0.0f;
+    s->nb_level = 0.0f;
+    s->nb_dre = 0.0f;
+    s->nb_dim = 0.0f;
+    s->notch_slow = 0.0f;
+    s->z15env_1 = 0.0f;
+    s->z15env_2 = 0.0f;
+    s->am_env_level = 0.0f;
     s->num_bits = 0;
     s->flags_seen = 0;
     s->framing_ok_announced = false;

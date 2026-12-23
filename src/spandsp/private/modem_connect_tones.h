@@ -76,6 +76,21 @@ struct modem_connect_tones_rx_state_s
     int32_t channel_level;
     /*! \brief The 15Hz AM power estimate */
     int32_t am_level;
+    /*! \brief A narrow resonator at 2100Hz, for finding the tone in heavy noise */
+    float nb_re;
+    float nb_im;
+    /*! \brief The resonator's output level, scaled to compare with channel_level */
+    float nb_level;
+    /*! \brief The resonator output's phase step, averaged, to measure the tone's frequency */
+    float nb_dre;
+    float nb_dim;
+    /*! \brief The in notch level, smoothed over about 64ms, to judge whether the line is
+               too noisy for the notch test */
+    float notch_slow;
+    /*! \brief The 15Hz AM filter state, and level, for the resonator's envelope */
+    float z15env_1;
+    float z15env_2;
+    float am_env_level;
     /*! \brief Sample counter for the small chunks of samples, after which a test is conducted. */
     int chunk_remainder;
     /*! \brief The code for the tone currently confirmed present in the audio. */

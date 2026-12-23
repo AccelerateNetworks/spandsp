@@ -176,7 +176,9 @@ enum v34_tx_stages_e
     /*! \brief 4T of scrambled ones, to end the control channel (V.34/12.6.3) */
     V34_TX_STAGE_HDX_CC_TURN_OFF,
     /*! \brief 35ms of scrambled ones, to end the primary channel (V.34/12.5.3.1) */
-    V34_TX_STAGE_HDX_PRI_TURN_OFF
+    V34_TX_STAGE_HDX_PRI_TURN_OFF,
+    /* Half-duplex control channel retrain (V.34/12.8): sending AC */
+    V34_TX_STAGE_HDX_AC
 };
 
 enum v34_events_e
@@ -374,6 +376,15 @@ typedef struct
     bool hdx_resync;
     /*! \brief Symbols of primary channel turn-off still to send */
     int turn_off_symbols;
+    /*! \brief Control channel symbols since the control channel last started, resynchronised
+               or retrained, until both ends have sent E. Too many means a retrain is
+               needed (V.34/12.6.1.5, 12.6.1.6, 12.6.2.5). */
+    int cc_watchdog;
+    /*! \brief Retrains since the control channel last came up properly */
+    int retrains;
+    /*! \brief Symbols of AC sent in this retrain */
+    int ac_symbols;
+    int ac_periods;
     /*! \brief Zero symbols still to send to empty the pulse shaping filter before silence */
     int drain_count;
     /*! \brief */
@@ -937,6 +948,40 @@ typedef struct
     bool cc_sh_seen;
     /*! \brief Symbols since the control channel signal was last present */
     int cc_quiet_count;
+    /*! \brief Runs of 180 degree phase changes, for spotting AC, per half baud phase while
+               waiting for Sh, and on the chosen phase otherwise */
+    int cc_half_ac_count[2];
+    int cc_ac_count;
+    /*! \brief Recent phase changes, per half baud phase, for spotting PPh while waiting
+               for Sh */
+    uint8_t cc_half_hist[2][16];
+    /*! \brief Symbols spent waiting for the far end's Sh */
+    int cc_wait_symbols;
+    /*! \brief The most this modem will accept on the primary channel, as a rate code N
+               (2400N bit/s), from what it has measured. 0 for no limit. */
+    int hdx_rate_limit;
+    /*! \brief The rate code N of the primary channel data last received */
+    int hdx_rate_in_use;
+    /*! \brief Samples spent waiting for the primary channel to start after the control
+               channel turned off */
+    int pri_wait_samples;
+    /*! \brief True while looking for PPh on both half baud phases */
+    bool cc_hunt;
+    /*! \brief True when E is expected after Sh, rather than after MPh */
+    bool cc_e_after_sh;
+    /*! \brief The control channel's error power, summed over its data, for reporting */
+    float cc_err_acc;
+    int cc_err_n;
+    /*! \brief Primary channel timing recovery: the learned clock offset, in half symbols
+               per symbol, and the fraction of a step not yet applied */
+    float pri_timing_freq;
+    float pri_timing_acc;
+    /*! \brief A least squares line through the equalizer's centre of energy, over a page */
+    int pri_fit_n;
+    float pri_fit_x;
+    float pri_fit_y;
+    float pri_fit_xx;
+    float pri_fit_xy;
     /*! \brief True for a primary channel resynchronisation (V.34/12.5), where B1 follows PP */
     bool pri_resync;
     /*! \brief The PP alignment training found, and the symbol count where PP ends */
