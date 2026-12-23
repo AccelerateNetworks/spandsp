@@ -393,6 +393,10 @@ typedef struct
     /*! \brief Half-duplex phase 2: times the source has restarted the tone B reversal and
                L1/L2 because the recipient asked again (V.34/12.2.1.3, 12.2.2.3) */
     int hdx_restarts;
+    /*! \brief Half-duplex: ask the source for the 16 point TRN in our INFOh */
+    bool infoh_request_trn16;
+    /*! \brief Test hook: the first tone B/A phase reversal has been left out */
+    bool test_reversal_skipped;
     /*! \brief */
     int bit_rate;
     /*! \brief The callback function used to get the next bit to be transmitted. */

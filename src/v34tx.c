@@ -492,7 +492,7 @@ static void prepare_infoh(v34_state_t *s)
     s->tx.infoh.preemphasis_filter = 0;
     /* TODO: choose the symbol rate from the line probing results */
     s->tx.infoh.baud_rate = s->tx.baud_rate;
-    s->tx.infoh.trn16 = 0;
+    s->tx.infoh.trn16 = s->tx.infoh_request_trn16;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -1879,6 +1879,16 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
            reaches the line half the pulse shaping filter (4 symbols) after it is sent. */
         if (++s->tx.tone_duration >= 24 - V34_INFO_TX_FILTER_STEPS/2)
         {
+#if defined(V34_TEST_HOOKS)
+            /* V34_TEST_SKIP_FIRST_REVERSAL: leave out our first reversal, so the recipient
+               has to restart probing (V.34/12.2.1.4.2) */
+            if (getenv("V34_TEST_SKIP_FIRST_REVERSAL")  &&  !s->tx.test_reversal_skipped)
+            {
+                s->tx.test_reversal_skipped = true;
+                s->tx.lastbit.re = -s->tx.lastbit.re;
+            }
+            /*endif*/
+#endif
             s->tx.lastbit.re = -s->tx.lastbit.re;
             s->tx.tone_duration = 0;
             s->tx.stage = V34_TX_STAGE_HDX_REVERSED_TONE;
@@ -1907,9 +1917,29 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
     case V34_TX_STAGE_HDX_WAIT_L2:
         /* V.34/12.2.1.2.5 and 12.2.2.1.5: receive L1 for 160ms and L2 for no more than
            500ms, then send tone again */
+        ++s->tx.tone_duration;
+        if (s->rx.received_event != V34_EVENT_REVERSAL_1
+            &&
+            s->rx.received_event != V34_EVENT_L2_SEEN)
+        {
+            /* V.34/12.2.1.4.2 and 12.2.2.4.2: the source's phase reversal has not been
+               seen. After 2s from our reversal, send our tone and phase reversal again. */
+            if (s->tx.tone_duration >= 1200 - 6)
+            {
+                s->tx.hdx_restarts++;
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - source's tone reversal not seen, tone and reversal again (%d)\n", s->tx.hdx_restarts);
+                s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
+                s->tx.tone_duration = 0;
+                s->tx.stage = V34_TX_STAGE_HDX_FIRST_TONE;
+                break;
+            }
+            /*endif*/
+            return zero;
+        }
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_L2_SEEN
             ||
-            ++s->tx.tone_duration >= 400)
+            s->tx.tone_duration >= 400)
         {
             s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
             s->tx.tone_duration = 0;
@@ -2305,6 +2335,37 @@ static __inline__ complex_sig_t quadrant_point(int q)
 }
 /*- End of function --------------------------------------------------------*/
 
+/* V.34/10.1.3.8: the 16 point TRN takes point p (2Q2 + Q1) of the quarter
+   superconstellation of Figure 5, rotated clockwise by q (2I2 + I1) times 90 degrees.
+   The points are scaled to the same average power as the 4 point TRN. */
+static complex_sig_t trn16_point(int q, int p)
+{
+    static const float quarter[4][2] =
+    {
+        { 0.31622777f,  0.31622777f},
+        {-0.94868330f,  0.31622777f},
+        { 0.31622777f, -0.94868330f},
+        {-0.94868330f, -0.94868330f}
+    };
+    float re;
+    float im;
+    float t;
+    int i;
+
+    re = quarter[p & 3][0];
+    im = quarter[p & 3][1];
+    for (i = 0;  i < (q & 3);  i++)
+    {
+        /* Rotate clockwise by 90 degrees */
+        t = re;
+        re = im;
+        im = -t;
+    }
+    /*endfor*/
+    return complex_sig_set(TRAINING_SCALE(re*TRAINING_AMP), TRAINING_SCALE(im*TRAINING_AMP));
+}
+/*- End of function --------------------------------------------------------*/
+
 /* V.34/10.1.3.7. S alternates point 0 and point 0 rotated counterclockwise by 90 degrees.
    S-bar alternates point 0 rotated by 180 degrees and by 270 degrees. */
 static __inline__ complex_sig_t s_point(int n, int bar)
@@ -2400,7 +2461,7 @@ static void s_not_s_baud_init(v34_state_t *s)
             s->tx.tone_duration = 70*baud_rate_parameters[s->tx.baud_rate].baud_rate/1000;
             span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel %d baud, %.1fHz carrier\n", baud_rate_parameters[s->tx.baud_rate].baud_rate, carrier_frequency(s->tx.baud_rate, s->tx.high_carrier));
             if (s->rx.infoh.trn16)
-                span_log(&s->logging, SPAN_LOG_WARNING, "Tx - 16 point TRN requested, but only 4 point TRN is supported\n");
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - 16 point TRN requested\n");
             /*endif*/
         }
         else if (s->tx.calling_party)
@@ -2498,6 +2559,25 @@ static complex_sig_t get_trn_baud(v34_state_t *s)
         /* V.34/10.1.3.8. Scrambled ones, 4 point, not differentially encoded. */
         q = scramble(&s->tx, 1);
         q |= (scramble(&s->tx, 1) << 1);
+        if (!s->tx.duplex  &&  s->rx.infoh.trn16)
+        {
+            /* V.34/10.2.3.4: the recipient asked for the 16 point TRN in INFOh bit 30.
+               Q1 and Q2 follow I1 and I2, and pick the point in the quadrant. */
+            b1 = scramble(&s->tx, 1);
+            b1 |= (scramble(&s->tx, 1) << 1);
+            s->tx.diff = q;
+            if (++s->tx.seq_count >= s->rx.infoh.length_of_trn*35*baud_rate_parameters[s->rx.infoh.baud_rate].baud_rate/1000)
+            {
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - TRN sent (%d symbols, 16 point)\n", s->tx.seq_count);
+                s->tx.current_getbaud = get_zero_baud;
+                v34_rx_cc_start(&s->rx);
+                s->tx.silence_next = (void (*)(void *)) pph_baud_init;
+                tx_silence_init(s, 70);
+            }
+            /*endif*/
+            return trn16_point(q, b1);
+        }
+        /*endif*/
         /* The differential encoder for J and MP starts from the final TRN symbol */
         s->tx.diff = q;
         if (!s->tx.duplex)
