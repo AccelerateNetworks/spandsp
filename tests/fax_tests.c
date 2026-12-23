@@ -64,6 +64,7 @@ The T.31 and TSB85 parts are incomplete right now.
 
 #include <stdlib.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <string.h>
@@ -174,6 +175,70 @@ bool use_receiver_not_ready = false;
 bool test_local_interrupt = false;
 
 double when = 0.0;
+
+/* A clock offset between the two ends of an audio path, for -O. Each direction is
+   resampled with a windowed sinc interpolator, so one end's sample clock runs fast
+   compared to the other's. */
+#define CLOCK_SKEW_BUF_LEN      16384
+#define CLOCK_SKEW_TAPS         32
+
+typedef struct
+{
+    int16_t buf[CLOCK_SKEW_BUF_LEN];
+    /* Total samples written into buf */
+    int64_t in;
+    /* Read position, in samples since the start, with a fraction */
+    double pos;
+    double ratio;
+} clock_skew_t;
+
+static clock_skew_t clock_skew[2];
+
+static void clock_skew_init(clock_skew_t *c, double ppm)
+{
+    memset(c, 0, sizeof(*c));
+    c->ratio = 1.0 + ppm*1.0e-6;
+    /* Start well behind the writer, so either sign of offset has room for a long call */
+    c->in = 4000;
+    c->pos = CLOCK_SKEW_TAPS;
+}
+
+static void clock_skew_process(clock_skew_t *c, int16_t amp[], int len)
+{
+    int i;
+    int k;
+    int64_t base;
+    double frac;
+    double x;
+    double w;
+    double sum;
+
+    for (i = 0;  i < len;  i++)
+        c->buf[(c->in + i) & (CLOCK_SKEW_BUF_LEN - 1)] = amp[i];
+    /*endfor*/
+    c->in += len;
+    for (i = 0;  i < len;  i++)
+    {
+        base = (int64_t) floor(c->pos);
+        frac = c->pos - base;
+        sum = 0.0;
+        for (k = -CLOCK_SKEW_TAPS/2 + 1;  k <= CLOCK_SKEW_TAPS/2;  k++)
+        {
+            x = k - frac;
+            w = 0.42 + 0.5*cos(M_PI*x/(CLOCK_SKEW_TAPS/2)) + 0.08*cos(2.0*M_PI*x/(CLOCK_SKEW_TAPS/2));
+            sum += ((fabs(x) < 1.0e-9)  ?  1.0  :  sin(M_PI*x)/(M_PI*x))*w*c->buf[(base + k) & (CLOCK_SKEW_BUF_LEN - 1)];
+        }
+        /*endfor*/
+        if (sum > 32767.0)
+            sum = 32767.0;
+        else if (sum < -32768.0)
+            sum = -32768.0;
+        /*endif*/
+        amp[i] = (int16_t) lrint(sum);
+        c->pos += c->ratio;
+    }
+    /*endfor*/
+}
 
 static int phase_b_handler(void *user_data, int result)
 {
@@ -657,6 +722,7 @@ int main(int argc, char *argv[])
     int xml_step;
     char buf[132 + 1];
     int line_model_no;
+    double clock_offset_ppm;
     int channel_codec;
     int rbs_pattern;
 #if defined(ENABLE_GUI)
@@ -695,6 +761,7 @@ int main(int argc, char *argv[])
     allowed_bilevel_resolutions[1] = 0;
     allowed = 0;
     line_model_no = 0;
+    clock_offset_ppm = 0.0;
     channel_codec = MUNGE_CODEC_NONE;
     rbs_pattern = 0;
     colour_enabled = false;
@@ -704,7 +771,7 @@ int main(int argc, char *argv[])
     xml_test_name[0] = "MRGN01";
     xml_test_name[1] = "MRGN01";
     xml_step = 0;
-    while ((opt = getopt(argc, argv, "7b:c:Cd:D:efFgH:i:Ilm:M:n:p:Ps:S:tT:u:v:x:X:z:")) != -1)
+    while ((opt = getopt(argc, argv, "7b:c:Cd:D:efFgH:i:Ilm:M:n:O:p:Ps:S:tT:u:v:x:X:z:")) != -1)
     {
         switch (opt)
         {
@@ -765,6 +832,10 @@ int main(int argc, char *argv[])
             break;
         case 'n':
             noise_level = atoi(optarg);
+            break;
+        case 'O':
+            /* Clock offset between the two ends, in ppm */
+            clock_offset_ppm = atof(optarg);
             break;
         case 'p':
             /*
@@ -906,6 +977,8 @@ int main(int argc, char *argv[])
     /*endif*/
 
     printf("Using T.38 version %d\n", t38_version);
+    clock_skew_init(&clock_skew[0], clock_offset_ppm);
+    clock_skew_init(&clock_skew[1], -clock_offset_ppm);
     if (use_ecm)
         printf("Using ECM\n");
     /*endif*/
@@ -1454,6 +1527,9 @@ int main(int argc, char *argv[])
                 if (!t30_call_active(chain[i].t30_state))
                 {
                     chain[i].completed = true;
+                    /* A finished FAX sends nothing more, rather than its last block over and over */
+                    vec_zeroi16(chain[i].path.audio_out_buf->amp, SAMPLES_PER_CHUNK);
+                    chain[i].path.audio_out_buf->len = SAMPLES_PER_CHUNK;
                     continue;
                 }
                 /*endif*/
@@ -1470,6 +1546,18 @@ int main(int argc, char *argv[])
                         chain[i].path.audio_out_buf->len = SAMPLES_PER_CHUNK;
                     }
                     /*endif*/
+                }
+                /*endif*/
+                if (clock_offset_ppm != 0.0  &&  i < 2)
+                {
+                    /* Make sure there is a full block to resample */
+                    if (chain[i].path.audio_out_buf->len < SAMPLES_PER_CHUNK)
+                    {
+                        vec_zeroi16(&chain[i].path.audio_out_buf->amp[chain[i].path.audio_out_buf->len], SAMPLES_PER_CHUNK - chain[i].path.audio_out_buf->len);
+                        chain[i].path.audio_out_buf->len = SAMPLES_PER_CHUNK;
+                    }
+                    /*endif*/
+                    clock_skew_process(&clock_skew[i], chain[i].path.audio_out_buf->amp, chain[i].path.audio_out_buf->len);
                 }
                 /*endif*/
                 if (chain[i].awgn_state)
