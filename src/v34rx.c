@@ -1356,6 +1356,58 @@ static void hdx_put_tone_bit(v34_rx_state_t *s, int bit)
 }
 /*- End of function --------------------------------------------------------*/
 
+static void hdx_recipient_tone_seen(v34_rx_state_t *s)
+{
+    v34_state_t *t;
+
+    /* V.34/12.3.3: the recipient did not get S, or did not like TRN, so it has gone back
+       to sending its tone, and will send INFOh again once it hears ours (12.2.1.2.6 and
+       12.2.2.1.6), or after 2s anyway (12.2.1.4.3 and 12.2.2.3.3). The source answers as
+       in 12.2.1.1.4 and 12.2.2.2.4: our tone, then INFOh, then phase 3 again. */
+    span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone instead of PPh, it wants phase 3 again (V.34/12.3.3)\n");
+    s->hdx_p3_watch = false;
+    s->hdx_tone_run[0] = 0;
+    s->hdx_tone_run[1] = 0;
+    s->pri_wait_samples = -1;
+    s->current_demodulator = V34_MODULATION_TONES;
+    s->stage = V34_RX_STAGE_INFOH;
+    s->received_event = V34_EVENT_TONE_SEEN;
+    s->target_bits = 51 - (4 + 8 + 4);
+    s->bit_count = 0;
+    s->bitstream = 0;
+    s->hdx_signal_bits = 0;
+    s->persistence1 = 0;
+    s->persistence2 = 0;
+    s->signal_present = true;
+    t = span_container_of(s, v34_state_t, rx);
+    v34_tx_hdx_phase3_restart(t);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_recipient_retry(v34_rx_state_t *s, const char *why)
+{
+    v34_state_t *t;
+
+    /* V.34/12.3.3: we are the recipient, and S did not come within 2s, or TRN was not
+       good enough. Send our tone and look for the source's, then send INFOh again
+       (12.2.1.2.6 and 12.2.2.1.6). */
+    span_log(s->logging, SPAN_LOG_FLOW, "Rx - %s, so phase 3 again (V.34/12.3.3)\n", why);
+    s->hdx_s_wait = -1;
+    s->pri_wait_samples = -1;
+    s->pri_stage = V34_PRI_RX_IDLE;
+    s->current_demodulator = V34_MODULATION_TONES;
+    s->stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
+    s->received_event = V34_EVENT_L2_SEEN;
+    s->persistence1 = 0;
+    s->persistence2 = 0;
+    s->bit_count = 0;
+    s->bitstream = 0;
+    s->signal_present = false;
+    t = span_container_of(s, v34_state_t, rx);
+    v34_tx_hdx_recipient_retry(t, why);
+}
+/*- End of function --------------------------------------------------------*/
+
 static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
 {
     /* Put info0, info1, tone A or tone B bits */
@@ -1365,6 +1417,27 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
         s->hdx_signal_bits++;
     else
         s->hdx_signal_bits = 0;
+    /*endif*/
+    if (!s->duplex  &&  s->hdx_p3_watch  &&  s->stage == V34_RX_STAGE_INFOH  &&  s->received_event == V34_EVENT_INFOH_OK)
+    {
+        /* We are sending phase 3 (S, S-bar, PP, TRN) as the source. 100ms of steady tone
+           from the recipient means it has given up on it (V.34/12.3.3). That is longer
+           than S, whose echo can look like a tone at some symbol rates and carriers. */
+        if (bit == 0  &&  s->signal_present)
+        {
+            if (++s->hdx_tone_run[0] >= 60)
+            {
+                hdx_recipient_tone_seen(s);
+                return;
+            }
+            /*endif*/
+        }
+        else
+        {
+            s->hdx_tone_run[0] = 0;
+        }
+        /*endif*/
+    }
     /*endif*/
     if (!s->duplex
         &&
@@ -1564,8 +1637,28 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                 case V34_RX_STAGE_INFOH:
                     process_rx_infoh(s, &s->infoh, s->info_buf);
                     s->received_event = V34_EVENT_INFOH_OK;
-                    /* TODO: the control channel (V.34/12.4) follows phase 3 */
-                    s->stage = V34_RX_STAGE_CC;
+                    if (!s->duplex  &&  s->half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+                    {
+                        if (s->hdx_p3_watch)
+                        {
+                            /* V.34/12.3.3: a new INFOh while we send phase 3. We missed the
+                               recipient's tone, but this INFOh will do: phase 3 again,
+                               with what it asks for. */
+                            span_log(s->logging, SPAN_LOG_FLOW, "Rx - INFOh again during phase 3 (V.34/12.3.3)\n");
+                            v34_tx_hdx_phase3_restart(span_container_of(s, v34_state_t, rx));
+                        }
+                        /*endif*/
+                        /* Keep the info receiver on through phase 3, to catch the
+                           recipient's tone or INFOh if it wants phase 3 again */
+                        s->hdx_p3_watch = true;
+                        s->hdx_tone_run[0] = 0;
+                        s->hdx_tone_run[1] = 0;
+                    }
+                    else
+                    {
+                        s->stage = V34_RX_STAGE_CC;
+                    }
+                    /*endif*/
                     break;
                 case V34_RX_STAGE_INFO1C:
                     process_rx_info1c(s, &s->info1c, s->info_buf);
@@ -2351,6 +2444,25 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
         }
         /*endif*/
         k = s->baud_half;
+        if (s->hdx_p3_watch  &&  s->cc_mode == V34_CC_RX_WAIT_PPH)
+        {
+            /* V.34/12.3.3: 100ms of the recipient's tone instead of PPh */
+            if (data_bits == 0  &&  s->cc_eq_power > 0.01f)
+            {
+                if (++s->hdx_tone_run[k] >= 60)
+                {
+                    hdx_recipient_tone_seen(s);
+                    return;
+                }
+                /*endif*/
+            }
+            else
+            {
+                s->hdx_tone_run[k] = 0;
+            }
+            /*endif*/
+        }
+        /*endif*/
         /* Look for AC (repeated 180 degree steps) on this half */
         if (data_bits == 2  &&  s->cc_eq_power > 0.01f)
         {
@@ -2484,6 +2596,25 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
     s->last_sample = *sample;
     s->cc_symbols++;
 
+    if (!s->duplex  &&  s->hdx_p3_watch  &&  s->cc_mode == V34_CC_RX_WAIT_PPH)
+    {
+        /* V.34/12.3.3: 100ms of the recipient's tone (no phase changes) instead of PPh */
+        if (data_bits == 0  &&  s->cc_eq_power > 0.01f)
+        {
+            if (++s->hdx_tone_run[0] >= 60)
+            {
+                hdx_recipient_tone_seen(s);
+                return;
+            }
+            /*endif*/
+        }
+        else
+        {
+            s->hdx_tone_run[0] = 0;
+        }
+        /*endif*/
+    }
+    /*endif*/
     if (!s->duplex
         &&
         (s->cc_mode == V34_CC_RX_WAIT_PPH  ||  (s->cc_mode == V34_CC_RX_RUN  &&  s->mp_seen >= 2)))
@@ -2765,6 +2896,7 @@ static void cc_pph_found(v34_rx_state_t *s)
 
     s->cc_e_after_sh = false;
     s->cc_pph_seen = true;
+    s->hdx_p3_watch = false;
     s->cc_hunt = false;
     s->cc_mode = V34_CC_RX_RUN;
     s->cc_quiet_count = 0;
@@ -4326,6 +4458,27 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                          10.0f*log10f(s->pri_mse_recent + 1.0e-10f));
                 s->pri_events |= V34_PRI_EVENT_TRN_DONE;
                 {
+                    bool bad;
+
+                    /* V.34/12.3.3: TRN not satisfactorily received. More than 1 bit in 10
+                       wrong is far below any data rate, so the training failed. */
+                    bad = (s->pri_trn_bits > 0  &&  10*s->pri_trn_errors > s->pri_trn_bits);
+#if defined(V34_TEST_HOOKS)
+                    if (s->test_trn_rejects > 0)
+                    {
+                        s->test_trn_rejects--;
+                        bad = true;
+                    }
+                    /*endif*/
+#endif
+                    if (bad)
+                    {
+                        hdx_recipient_retry(s, "TRN not satisfactory");
+                        return;
+                    }
+                    /*endif*/
+                }
+                {
                     int n;
 
                     /* Pick the data rate from what TRN measured (V.34/12.4.2.3 lets the
@@ -4574,6 +4727,21 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
     for (i = 0;  i < len;  i++)
     {
         power = power_meter_update(&s->power, amp[i]);
+        if (s->hdx_s_wait >= 0)
+        {
+            /* V.34/12.3.3: after sending INFOh the recipient allows 2s for S */
+            if (s->pri_stage > V34_PRI_RX_S_BAR)
+            {
+                s->hdx_s_wait = -1;
+            }
+            else if (++s->hdx_s_wait >= 2*SAMPLE_RATE)
+            {
+                hdx_recipient_retry(s, "no S within 2s of INFOh");
+                return i + 1;
+            }
+            /*endif*/
+        }
+        /*endif*/
         if (!s->duplex  &&  s->pri_wait_samples >= 0  &&  s->pri_stage != V34_PRI_RX_DATA)
         {
             if (++s->pri_wait_samples >= 8*SAMPLE_RATE)
@@ -5078,6 +5246,15 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.hdx_far_tone_seen = false;
     s->rx.hdx_signal_bits = 0;
     s->rx.hdx_restarts_seen = 0;
+    s->rx.hdx_p3_watch = false;
+    s->rx.hdx_tone_run[0] = 0;
+    s->rx.hdx_tone_run[1] = 0;
+    s->rx.hdx_s_wait = -1;
+#if defined(V34_TEST_HOOKS)
+    /* V34_TEST_REJECT_TRN=n: the half-duplex recipient treats its first n TRNs as
+       unsatisfactory (V.34/12.3.3) */
+    s->rx.test_trn_rejects = (getenv("V34_TEST_REJECT_TRN"))  ?  atoi(getenv("V34_TEST_REJECT_TRN"))  :  0;
+#endif
     /* The first info message is INFO0, in both half and full duplex modes (V.34/11.2 and 12.2) */
     s->rx.target_bits = 49 - (4 + 8 + 4);
 

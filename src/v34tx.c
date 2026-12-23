@@ -340,6 +340,8 @@ static void pph_baud_init(v34_state_t *s);
 /* Control channel retrains (V.34/12.8) allowed before V.34 gives up on the line */
 /* 6s periods of AC with no answer, before giving up */
 #define V34_HDX_MAX_AC_PERIODS      20
+/* Times phase 3 may be started again because the recipient asked (V.34/12.3.3) */
+#define V34_HDX_MAX_P3_RETRIES      5
 #define V34_HDX_MAX_RETRAINS        5
 /* V.34/12.6: 3s at 600 baud */
 #define V34_HDX_CC_TIMEOUT          (3*600)
@@ -2242,6 +2244,8 @@ static complex_sig_t get_infoh_baud(v34_state_t *s)
         /* V.34/12.3.2.1: after sending INFOh, the recipient goes silent and conditions its
            receiver for S and S-bar, at the symbol rate and carrier INFOh selected */
         v34_rx_primary_channel_start(&s->rx, s->tx.infoh.baud_rate, s->tx.infoh.use_high_carrier);
+        /* V.34/12.3.3: S must come within 2s */
+        s->rx.hdx_s_wait = 0;
         s->rx.pri_request_trn16 = s->tx.infoh.trn16;
         s->rx.pri_hdx_trn_symbols = s->tx.infoh.length_of_trn*35*baud_rate_parameters[s->tx.infoh.baud_rate].baud_rate/1000;
         /* TODO: the control channel (V.34/12.4) follows phase 3 */
@@ -3313,6 +3317,56 @@ void v34_tx_cc_retrain(v34_state_t *s, const char *why)
 }
 /*- End of function --------------------------------------------------------*/
 
+void v34_tx_hdx_phase3_restart(v34_state_t *s)
+{
+    /* V.34/12.3.3, at the source: the recipient has sent its tone (or a new INFOh) instead
+       of PPh, because S did not come or TRN was poor. Stop what we are sending, send our
+       tone, and when INFOh arrives start phase 3 again (12.2.1.1.4 and 12.2.2.2.4). */
+    if (++s->tx.hdx_p3_retries > V34_HDX_MAX_P3_RETRIES)
+    {
+        span_log(&s->logging, SPAN_LOG_WARNING, "Tx - the recipient asked for phase 3 again %d times\n", s->tx.hdx_p3_retries - 1);
+        s->tx.retrains = V34_HDX_MAX_RETRAINS + 1;
+        v34_tx_give_up(s);
+        return;
+    }
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - phase 3 again (%d), our tone until INFOh\n", s->tx.hdx_p3_retries);
+    s->tx.pri_phase = 0;
+    s->tx.silence_next = NULL;
+    s->tx.cc_data = false;
+    s->tx.cc_watchdog = 0;
+    s->tx.ac_symbols = 0;
+    s->tx.hdx_resync = false;
+    s->tx.current_get_bit = s->tx.get_bit;
+    /* The new INFOh sets the power reduction again */
+    s->tx.gain = s->tx.nominal_gain;
+    hdx_post_l2_tone_init(s);
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_hdx_recipient_retry(v34_state_t *s, const char *why)
+{
+    /* V.34/12.3.3, at the recipient: send our tone, and after the source's tone, INFOh
+       again (12.2.1.2.6 and 12.2.2.1.6). The receiver has already been set to look for
+       the source's tone. */
+    if (++s->tx.hdx_p3_retries > V34_HDX_MAX_P3_RETRIES)
+    {
+        span_log(&s->logging, SPAN_LOG_WARNING, "Tx - phase 3 failed %d times (%s)\n", s->tx.hdx_p3_retries - 1, why);
+        s->tx.retrains = V34_HDX_MAX_RETRAINS + 1;
+        v34_tx_give_up(s);
+        return;
+    }
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - our tone, then INFOh again (%d)\n", s->tx.hdx_p3_retries);
+    s->tx.silence_next = NULL;
+    s->tx.tone_duration = 0;
+    s->tx.current_modulator = V34_MODULATION_CC;
+    s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
+    s->tx.stage = V34_TX_STAGE_HDX_SECOND_TONE;
+    s->tx.current_getbaud = get_hdx_tone_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
 void v34_tx_cc_ac_detected(v34_state_t *s)
 {
     /* V.34/12.8.2: respond to the far end's retrain, unless we are already doing so. A
@@ -4061,6 +4115,7 @@ static int v34_tx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_
     s->tx.high_carrier = high_carrier;
     s->tx.hold_count = 0;
     s->tx.hdx_restarts = 0;
+    s->tx.hdx_p3_retries = 0;
 
     s->tx.v34_carrier_phase_rate = dds_phase_ratef(carrier_frequency(s->tx.baud_rate, s->tx.high_carrier));
     if (s->calling_party)

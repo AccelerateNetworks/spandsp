@@ -44,6 +44,8 @@ void v34_tx_cc_pph_detected(v34_state_t *s);
 void v34_tx_cc_sh_detected(v34_state_t *s);
 void v34_tx_cc_ac_detected(v34_state_t *s);
 void v34_tx_cc_retrain(v34_state_t *s, const char *why);
+void v34_tx_hdx_phase3_restart(v34_state_t *s);
+void v34_tx_hdx_recipient_retry(v34_state_t *s, const char *why);
 int v34_hdx_rate_from_snr(int baud_rate, float snr_db);
 void v34_rx_cc_resync(v34_rx_state_t *s);
 void v34_rx_cc_listen_for_pph(v34_rx_state_t *s);

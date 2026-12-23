@@ -397,6 +397,9 @@ typedef struct
     bool infoh_request_trn16;
     /*! \brief Test hook: the first tone B/A phase reversal has been left out */
     bool test_reversal_skipped;
+    /*! \brief Half-duplex: times phase 3 has been started again, because the recipient
+               sent its tone instead of PPh (V.34/12.3.3) */
+    int hdx_p3_retries;
     /*! \brief */
     int bit_rate;
     /*! \brief The callback function used to get the next bit to be transmitted. */
@@ -1056,6 +1059,18 @@ typedef struct
     /*! \brief Half-duplex phase 2: times the recipient has been seen restarting its tone
                and phase reversal after we sent L1/L2 */
     int hdx_restarts_seen;
+    /*! \brief Half-duplex source: INFOh has been received, and until the recipient's PPh
+               comes we watch for its tone, which means it wants phase 3 again (V.34/12.3.3) */
+    bool hdx_p3_watch;
+    /*! \brief Half-duplex source: length of the current run of steady tone in that watch,
+               in info bits or control channel symbols (one per half baud phase while
+               hunting) */
+    int hdx_tone_run[2];
+    /*! \brief Half-duplex recipient: samples since INFOh was sent, while S has not been
+               seen, or -1 (V.34/12.3.3 allows 2s) */
+    int hdx_s_wait;
+    /*! \brief Test hook: TRNs the recipient is still to treat as unsatisfactory */
+    int test_trn_rejects;
     /*! \brief Half-duplex: the length of TRN set by INFOh, in symbols */
     int pri_hdx_trn_symbols;
     /*! \brief A descrambler fed differentially decoded bits during TRN */
