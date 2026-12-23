@@ -393,6 +393,7 @@ static void v34_start(fax_state_t *s, bool source)
     v = &s->modems.fast_modems.v34;
     v34_init(v, baud_rate, bit_rate, s->t30.calling_party, false, v34_get_bit, s, v34_put_bit, s);
     span_log_set_level(v34_get_logging_state(v), span_log_get_level(&s->logging));
+    span_log_set_message_handler(v34_get_logging_state(v), s->logging.span_message, s->logging.user_data);
     v34_half_duplex_change_mode(v, (source)  ?  V34_HALF_DUPLEX_SOURCE  :  V34_HALF_DUPLEX_RECIPIENT);
     s->modems.fast_modem = -1;
     s->v34_source = source;
@@ -493,11 +494,56 @@ static void v8_begin(fax_state_t *s)
     v8_parms.jm_cm.t66 = -1;
     v8_restart(&s->v8, s->t30.calling_party, &v8_parms);
     span_log_set_level(v8_get_logging_state(&s->v8), span_log_get_level(&s->logging));
+    span_log_set_message_handler(v8_get_logging_state(&s->v8), s->logging.span_message, s->logging.user_data);
     s->v8_tx_done = false;
+    s->v8_wait_samples = 0;
+    /* Lab survey only: SPANDSP_V8_PROBE stops the calling side after JM, before CJ */
+    s->v8_probe = (getenv("SPANDSP_V8_PROBE") != NULL  &&  s->t30.calling_party);
     s->v34_phase = FAX_V34_V8;
     span_log(&s->logging, SPAN_LOG_FLOW, "Starting V.8, offering V.34 half-duplex\n");
 }
 /*- End of function --------------------------------------------------------*/
+#endif
+
+#if defined(SPANDSP_SUPPORT_V34)
+static void v8_caller_checks(fax_state_t *s, int len)
+{
+    if (!s->t30.calling_party)
+        return;
+    /*endif*/
+    if (s->v8_probe  &&  s->v8.got_cm_jm)
+    {
+        /* Lab survey probe: log what the answerer offered, and carry on without V.34.
+           CJ was queued, but is never sent, as V.8 transmission stops here. */
+        span_log(&s->logging, SPAN_LOG_FLOW, "V8PROBE: tone=%s JM call_function=%s modulations=0x%X protocols=%d pstn_access=%d pcm=%d\n",
+                 modem_connect_tone_to_str(s->v8.result.modem_connect_tone),
+                 v8_call_function_to_str(s->v8.result.jm_cm.call_function),
+                 s->v8.result.jm_cm.modulations,
+                 s->v8.result.jm_cm.protocols,
+                 s->v8.result.jm_cm.pstn_access,
+                 s->v8.result.jm_cm.pcm_modem_availability);
+        v8_log_supported_modulations(&s->v8, s->v8.result.jm_cm.modulations);
+        v34_fallback(s);
+        return;
+    }
+    /*endif*/
+    /* A calling FAX machine waits for ANSam. If no modem connect tone at all has been
+       heard after 5s (e.g. the answerer goes straight to V.21), stop waiting, or the
+       V.21 DIS would never be heard. */
+    if (s->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_NONE)
+    {
+        s->v8_wait_samples += len;
+        if (s->v8_wait_samples >= milliseconds_to_samples(5000))
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "%sNo modem connect tone after 5s. Giving up on V.8\n", (s->v8_probe)  ?  "V8PROBE: "  :  "");
+            v34_fallback(s);
+        }
+        /*endif*/
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
 #endif
 
 static void hdlc_underflow_handler(void *user_data)
@@ -529,6 +575,9 @@ SPAN_DECLARE(int) fax_rx(fax_state_t *s, int16_t *amp, int len)
     {
         v8_rx(&s->v8, amp, len);
         t30_timer_update(&s->t30, len);
+        if (s->v34_phase == FAX_V34_V8)
+            v8_caller_checks(s, len);
+        /*endif*/
         return 0;
     }
     /*endif*/

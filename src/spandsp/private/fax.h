@@ -79,6 +79,10 @@ struct fax_state_s
     /*! \brief The last modem types T.30 asked for, to replay if V.8 does not lead to V.34 */
     int last_rx_type[4];
     int last_tx_type[4];
+    /*! \brief Samples the calling side has spent in V.8 without hearing a modem connect tone */
+    int v8_wait_samples;
+    /*! \brief Probe mode (lab survey only): stop after JM, without CJ or V.34 */
+    bool v8_probe;
 #endif
 
     /*! \brief Error and flow logging control */
