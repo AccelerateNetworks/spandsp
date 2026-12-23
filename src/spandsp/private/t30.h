@@ -341,6 +341,8 @@ struct t30_state_s
 
     /*! \brief the FCF2 field of the last PPS message we received. */
     uint8_t last_pps_fcf2;
+    /*! \brief The FCF of the last final frame we received and acted on. */
+    uint8_t last_rx_final_fcf;
     /*! \brief True if all frames of the current received ECM block are now OK */
     bool rx_ecm_block_ok;
     /*! \brief A count of successfully received ECM frames, to assess progress as a basis for

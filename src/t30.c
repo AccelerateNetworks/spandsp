@@ -3153,6 +3153,11 @@ static bool v34_late_response(t30_state_t *s, const uint8_t *msg)
     if (!s->v34_mode)
         return false;
     /*endif*/
+    /* In state IV we are sending a page, so only a copy of the response that brought us
+       here can be late. Anything else stays unexpected. */
+    if (s->state == T30_STATE_IV  &&  (msg[2] & 0xFE) != s->last_rx_final_fcf)
+        return false;
+    /*endif*/
     switch (msg[2] & 0xFE)
     {
     case T30_MCF:
@@ -5941,6 +5946,7 @@ static void process_rx_control_msg(t30_state_t *s, const uint8_t *msg, int len)
             break;
         }
         /*endswitch*/
+        s->last_rx_final_fcf = msg[2] & 0xFE;
     }
     /*endif*/
 }
