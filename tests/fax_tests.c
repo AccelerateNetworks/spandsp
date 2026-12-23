@@ -195,6 +195,207 @@ typedef struct
 /* One per chain element that sends audio. The two ends of each audio path get opposite offsets. */
 static clock_skew_t clock_skew[7];
 
+/* -j: packet path impairments on the audio a FAX terminal sends, in 20ms slots, as a
+   media path and FreeSWITCH reading without a jitter buffer hand it to the far modem.
+   A comma separated list of:
+       ccdrop=ms  when this terminal's V.34 control channel starts again (Sh), the slot
+                  that many ms later is lost: comfort noise in its place, no change of
+                  timing (a carrier dropping 20ms with a timestamp jump, as some carriers do
+                  where the control channel restarts)
+       ccfs=ms    at the same point, a comfort noise slot is inserted, and 3 slots later
+                  a real slot is thrown away to catch up (FreeSWITCH, a late packet)
+       cng=P      in any slot, with P% chance, insert a comfort noise slot, and throw a real
+                  one away 1 to 5 slots later
+       drop=P     in any slot, with P% chance, the slot is lost (comfort noise in its place)
+       seed=N     random seed
+       at=N       only the FAX at chain position N (default: every FAX) */
+#define SLOT_LEN                160
+#define SLOT_FIFO_SLOTS         32
+
+typedef struct
+{
+    bool enabled;
+    int at;
+    int ccdrop_ms;
+    int ccfs_ms;
+    int cng_pc;
+    int drop_pc;
+    unsigned int seed;
+} slot_impair_cfg_t;
+
+typedef struct
+{
+    int16_t fifo[SLOT_LEN*SLOT_FIFO_SLOTS];
+    int fifo_len;
+    /* Samples until a control channel restart event fires, or -1 */
+    int cc_lost_in;
+    int cc_fs_in;
+    /* Slots until a real slot is thrown away, or -1 */
+    int drop_in;
+    int last_stage;
+    unsigned int rng;
+    int inserted;
+    int dropped;
+    int lost;
+} slot_impair_t;
+
+static slot_impair_cfg_t slot_impair_cfg;
+static slot_impair_t slot_impair[7];
+
+static unsigned int slot_rand(slot_impair_t *p)
+{
+    p->rng = p->rng*1103515245 + 12345;
+    return (p->rng >> 16) & 0x7FFF;
+}
+
+static void slot_comfort_noise(slot_impair_t *p, int16_t amp[])
+{
+    int i;
+
+    /* About -65dBm0, as a comfort noise generator gives in a quiet gap */
+    for (i = 0;  i < SLOT_LEN;  i++)
+        amp[i] = (int16_t) ((int) (slot_rand(p) & 0x1F) - 16);
+    /*endfor*/
+}
+
+static void slot_impair_parse(const char *spec)
+{
+    char buf[200];
+    char *tok;
+    char *save;
+
+    memset(&slot_impair_cfg, 0, sizeof(slot_impair_cfg));
+    slot_impair_cfg.at = -1;
+    slot_impair_cfg.ccdrop_ms = -1;
+    slot_impair_cfg.ccfs_ms = -1;
+    slot_impair_cfg.seed = 1;
+    slot_impair_cfg.enabled = true;
+    snprintf(buf, sizeof(buf), "%s", spec);
+    for (tok = strtok_r(buf, ",", &save);  tok;  tok = strtok_r(NULL, ",", &save))
+    {
+        if (strncmp(tok, "ccdrop=", 7) == 0)
+            slot_impair_cfg.ccdrop_ms = atoi(tok + 7);
+        else if (strcmp(tok, "ccdrop") == 0)
+            slot_impair_cfg.ccdrop_ms = 0;
+        else if (strncmp(tok, "ccfs=", 5) == 0)
+            slot_impair_cfg.ccfs_ms = atoi(tok + 5);
+        else if (strcmp(tok, "ccfs") == 0)
+            slot_impair_cfg.ccfs_ms = 0;
+        else if (strncmp(tok, "cng=", 4) == 0)
+            slot_impair_cfg.cng_pc = atoi(tok + 4);
+        else if (strncmp(tok, "drop=", 5) == 0)
+            slot_impair_cfg.drop_pc = atoi(tok + 5);
+        else if (strncmp(tok, "seed=", 5) == 0)
+            slot_impair_cfg.seed = (unsigned int) atoi(tok + 5);
+        else if (strncmp(tok, "at=", 3) == 0)
+            slot_impair_cfg.at = atoi(tok + 3);
+        else
+        {
+            fprintf(stderr, "Unknown -j item %s\n", tok);
+            exit(2);
+        }
+        /*endif*/
+    }
+    /*endfor*/
+}
+
+static void slot_impair_init(slot_impair_t *p, int i)
+{
+    memset(p, 0, sizeof(*p));
+    p->cc_lost_in = -1;
+    p->cc_fs_in = -1;
+    p->drop_in = -1;
+    p->last_stage = -1;
+    p->rng = slot_impair_cfg.seed*7919 + i;
+}
+
+/* amp must hold exactly SLOT_LEN samples. stage is the terminal's V.34 transmit stage, or -1. */
+static void slot_impair_process(slot_impair_t *p, int16_t amp[], int stage, int i)
+{
+    bool insert;
+    bool lost;
+
+    if (stage >= 0  &&  stage != p->last_stage)
+    {
+#if defined(SPANDSP_SUPPORT_V34)
+        if (stage == V34_TX_STAGE_HDX_SH)
+        {
+            if (slot_impair_cfg.ccdrop_ms >= 0)
+                p->cc_lost_in = slot_impair_cfg.ccdrop_ms*8;
+            /*endif*/
+            if (slot_impair_cfg.ccfs_ms >= 0)
+                p->cc_fs_in = slot_impair_cfg.ccfs_ms*8;
+            /*endif*/
+        }
+        /*endif*/
+#endif
+        p->last_stage = stage;
+    }
+    /*endif*/
+    lost = false;
+    insert = false;
+    if (p->cc_lost_in >= 0  &&  (p->cc_lost_in -= SLOT_LEN) < 0)
+    {
+        lost = true;
+        p->cc_lost_in = -1;
+    }
+    /*endif*/
+    if (p->cc_fs_in >= 0  &&  (p->cc_fs_in -= SLOT_LEN) < 0)
+    {
+        insert = true;
+        p->cc_fs_in = -1;
+        p->drop_in = 3;
+    }
+    /*endif*/
+    if (slot_impair_cfg.drop_pc  &&  (int) (slot_rand(p)%100) < slot_impair_cfg.drop_pc)
+        lost = true;
+    /*endif*/
+    if (slot_impair_cfg.cng_pc  &&  p->drop_in < 0  &&  (int) (slot_rand(p)%100) < slot_impair_cfg.cng_pc)
+    {
+        insert = true;
+        p->drop_in = 1 + slot_rand(p)%5;
+    }
+    /*endif*/
+    /* The real slot joins the queue, lost or not */
+    if (p->fifo_len + SLOT_LEN <= SLOT_LEN*SLOT_FIFO_SLOTS)
+    {
+        if (lost)
+        {
+            slot_comfort_noise(p, &p->fifo[p->fifo_len]);
+            p->lost++;
+            printf("Impairment at %d: a slot lost\n", i);
+        }
+        else
+        {
+            memcpy(&p->fifo[p->fifo_len], amp, SLOT_LEN*sizeof(int16_t));
+        }
+        /*endif*/
+        p->fifo_len += SLOT_LEN;
+    }
+    /*endif*/
+    if (insert)
+    {
+        /* The packet is late: comfort noise now, and everything after it comes later */
+        slot_comfort_noise(p, amp);
+        p->inserted++;
+        printf("Impairment at %d: comfort noise slot inserted\n", i);
+        return;
+    }
+    /*endif*/
+    memcpy(amp, p->fifo, SLOT_LEN*sizeof(int16_t));
+    p->fifo_len -= SLOT_LEN;
+    memmove(p->fifo, &p->fifo[SLOT_LEN], p->fifo_len*sizeof(int16_t));
+    if (p->drop_in >= 0  &&  --p->drop_in < 0  &&  p->fifo_len >= SLOT_LEN)
+    {
+        /* Catch up: a real slot is thrown away */
+        p->fifo_len -= SLOT_LEN;
+        memmove(p->fifo, &p->fifo[SLOT_LEN], p->fifo_len*sizeof(int16_t));
+        p->dropped++;
+        printf("Impairment at %d: a slot thrown away to catch up\n", i);
+    }
+    /*endif*/
+}
+
 static void clock_skew_init(clock_skew_t *c, double ppm)
 {
     memset(c, 0, sizeof(*c));
@@ -785,7 +986,7 @@ int main(int argc, char *argv[])
     xml_test_name[0] = "MRGN01";
     xml_test_name[1] = "MRGN01";
     xml_step = 0;
-    while ((opt = getopt(argc, argv, "7b:c:Cd:D:efFgH:i:Ilm:M:n:O:p:Ps:S:tT:u:v:x:X:z:")) != -1)
+    while ((opt = getopt(argc, argv, "7b:c:Cd:D:efFgH:i:Ij:lm:M:n:O:p:Ps:S:tT:u:v:x:X:z:")) != -1)
     {
         switch (opt)
         {
@@ -834,6 +1035,9 @@ int main(int argc, char *argv[])
             break;
         case 'I':
             t38_simulate_incrementing_repeats = true;
+            break;
+        case 'j':
+            slot_impair_parse(optarg);
             break;
         case 'l':
             log_audio = true;
@@ -992,7 +1196,10 @@ int main(int argc, char *argv[])
 
     printf("Using T.38 version %d\n", t38_version);
     for (i = 0;  i < 7;  i++)
+    {
         clock_skew_init(&clock_skew[i], 0.0);
+        slot_impair_init(&slot_impair[i], i);
+    }
     /*endfor*/
     if (use_ecm)
         printf("Using ECM\n");
@@ -1599,6 +1806,26 @@ int main(int argc, char *argv[])
                     }
                     /*endif*/
                     clock_skew_process(&clock_skew[i], chain[i].path.audio_out_buf->amp, chain[i].path.audio_out_buf->len);
+                }
+                /*endif*/
+                if (slot_impair_cfg.enabled  &&  (slot_impair_cfg.at < 0  ||  slot_impair_cfg.at == i))
+                {
+                    int stage;
+
+                    if (chain[i].path.audio_out_buf->len < SLOT_LEN)
+                    {
+                        vec_zeroi16(&chain[i].path.audio_out_buf->amp[chain[i].path.audio_out_buf->len], SLOT_LEN - chain[i].path.audio_out_buf->len);
+                        chain[i].path.audio_out_buf->len = SLOT_LEN;
+                    }
+                    /*endif*/
+                    stage = -1;
+#if defined(SPANDSP_SUPPORT_V34)
+                    /* 3 is FAX_V34_ACTIVE, private to fax.c */
+                    if (chain[i].node.fax_state->v34_phase == 3)
+                        stage = chain[i].node.fax_state->modems.fast_modems.v34.tx.stage;
+                    /*endif*/
+#endif
+                    slot_impair_process(&slot_impair[i], chain[i].path.audio_out_buf->amp, stage, i);
                 }
                 /*endif*/
                 if (chain[i].awgn_state)
