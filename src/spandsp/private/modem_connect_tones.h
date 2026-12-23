@@ -109,6 +109,8 @@ struct modem_connect_tones_rx_state_s
     int tone_samples;
     /*! \brief Samples since the answer tone test last passed */
     int tone_off_samples;
+    /*! \brief Samples for which the 15Hz AM test has passed without a break */
+    int am_samples;
     /*! \brief The confirmed tone code. */
     int hit;
     /*! \brief A V.21 FSK modem context used when searching for FAX preamble. */

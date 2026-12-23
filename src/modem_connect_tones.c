@@ -657,6 +657,9 @@ SPAN_DECLARE(int) modem_connect_tones_rx(modem_connect_tones_rx_state_t *s,
                     ++s->dropout < milliseconds_to_samples(40))
                 {
                     s->tone_cycle_duration++;
+                    /* The step rings the 15Hz AM filter, so the AM must be timed afresh */
+                    s->tone_samples = 0;
+                    s->am_samples = 0;
                     continue;
                 }
                 /*endif*/
@@ -702,17 +705,31 @@ SPAN_DECLARE(int) modem_connect_tones_rx(modem_connect_tones_rx_state_t *s,
             if (tone_test)
             {
                 s->tone_off_samples = 0;
-                if (++s->tone_samples >= milliseconds_to_samples(300)
-                    &&
-                    s->fast_ansam
-                    &&
-                    s->tone_present == MODEM_CONNECT_TONES_NONE
-                    &&
-                    ((noisy)  ?  (s->am_env_level*15.0f/256.0f > s->nb_level)  :  (s->am_level*15/256 > s->channel_level)))
+                s->tone_samples++;
+                if (s->fast_ansam  &&  s->tone_present == MODEM_CONNECT_TONES_NONE)
                 {
-                    /* 300ms of 2100Hz with the 15Hz AM is ANSam. Report it now, so V.8 can start
+                    /* Any step in level (the tone starting, a dip, a dropout) rings the 15Hz
+                       filter for a while, and can look like AM. So the AM only counts once the
+                       tone has been steady for 200ms, and must then hold for 200ms. */
+                    if (s->tone_samples > milliseconds_to_samples(200)
+                        &&
+                        ((noisy)  ?  (s->am_env_level*15.0f/256.0f > s->nb_level)  :  (s->am_level*15/256 > s->channel_level)))
+                    {
+                        s->am_samples++;
+                    }
+                    else
+                    {
+                        s->am_samples = 0;
+                    }
+                    /*endif*/
+                }
+                /*endif*/
+                if (s->am_samples >= milliseconds_to_samples(200))
+                {
+                    /* 2100Hz with a steady 15Hz AM is ANSam. Report it now, so V.8 can start
                        its Te period, rather than waiting about 1.4s for three phase reversals.
                        A glitch on the path then cannot push CM past the end of a short ANSam. */
+                    s->am_samples = 0;
                     report_tone_state(s,
                                       (s->good_cycles > 0)  ?  MODEM_CONNECT_TONES_ANSAM_PR  :  MODEM_CONNECT_TONES_ANSAM,
                                       lfastrintf(((s->channel_level == 0)  ?  (-96.329f + DBM0_MAX_POWER)  :  amplitude_ratio_to_db(s->channel_level/32768.0f)) + DBM0_MAX_POWER + 0.8f));
@@ -964,6 +981,9 @@ SPAN_DECLARE(modem_connect_tones_rx_state_t *) modem_connect_tones_rx_init(modem
     s->fast_ansam = false;
     s->tone_samples = 0;
     s->tone_off_samples = 0;
+    s->am_samples = 0;
+    s->am_samples = 0;
+    s->am_samples = 0;
     s->hit = MODEM_CONNECT_TONES_NONE;
     s->tone_on = false;
     s->tone_callback = tone_callback;
