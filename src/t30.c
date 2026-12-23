@@ -346,8 +346,10 @@ enum
     carrier to pass, before continuing. This timer is specified as 200ms, but no tolerance is specified.
     It is unnamed in T.30. Here we term it T4_DROPPED */
 #define DEFAULT_TIMER_T4_DROPPED        200
-/*! Time to wait for a good response, after a corrupt one, on the V.34 control channel */
-#define DEFAULT_TIMER_T4_V34_BAD        1000
+/*! On the V.34 control channel, a corrupt frame whose address and control octets still
+    say it was the final frame of a response is the end of that response, as the carrier
+    drop is with V.21. Repeat the command after the same 200ms as T4-dropped. */
+#define DEFAULT_TIMER_T4_V34_BAD        DEFAULT_TIMER_T4_DROPPED
 
 /*! Timer T4C is a fake timer state for internal use */
 
@@ -7008,6 +7010,19 @@ static void t30_hdlc_rx_status(void *user_data, int status)
             case TIMER_IS_T4C:
                 timer_t4_dropped_start(s);
                 break;
+            case TIMER_IS_T4:
+                /* In V.34 mode the far end's control channel only stops while we wait for a
+                   response if something has gone wrong: no response is coming on it. As
+                   with a carrier drop under V.21, repeat the command after T4-dropped. T4
+                   itself keeps running, rather than T4-dropped, which a carrier up would
+                   park as T4C, as no carrier drop would follow on the control channel. */
+                if (s->v34_mode  &&  s->timer_t2_t4 > milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD))
+                {
+                    span_log(&s->logging, SPAN_LOG_FLOW, "V.34: no control channel from the far end. Repeating the command in %dms\n", DEFAULT_TIMER_T4_V34_BAD);
+                    s->timer_t2_t4 = milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD);
+                }
+                /*endif*/
+                break;
             }
             /*endswitch*/
         }
@@ -7070,19 +7085,35 @@ SPAN_DECLARE(void) t30_hdlc_accept(void *user_data, const uint8_t *msg, int len,
 
     s = (t30_state_t *) user_data;
 #if defined(V34_TEST_HOOKS)
-    /* T30_TEST_BAD_PP_RESPONSES=n: treat the first n good responses to post page commands
-       as corrupt, as if the line had hit them */
+    /* T30_TEST_BAD_PP_RESPONSES=n[,last][,nohdr]: treat the first n good responses to post
+       page commands as corrupt, as if the line had hit them. "last" only hits responses to
+       the last page's command (EOP). "nohdr" also spoils the address and control octets,
+       as a hit at the start of the frame would. */
     if (ok  &&  getenv("T30_TEST_BAD_PP_RESPONSES")  &&  s->test_bad_pp_responses < atoi(getenv("T30_TEST_BAD_PP_RESPONSES")))
     {
+        static uint8_t test_buf[300];
+        bool last_only;
+
+        last_only = (strstr(getenv("T30_TEST_BAD_PP_RESPONSES"), "last") != NULL);
         switch (s->state)
         {
         case T30_STATE_II_Q:
         case T30_STATE_IV_PPS_NULL:
         case T30_STATE_IV_PPS_Q:
         case T30_STATE_IV_EOR:
+            if (last_only  &&  (s->next_tx_step & 0xFE) != T30_EOP  &&  (s->next_tx_step & 0xFE) != T30_PRI_EOP)
+                break;
+            /*endif*/
             s->test_bad_pp_responses++;
             span_log(&s->logging, SPAN_LOG_FLOW, "Test: corrupting this post page response\n");
             ok = false;
+            if (strstr(getenv("T30_TEST_BAD_PP_RESPONSES"), "nohdr")  &&  len >= 2  &&  len <= (int) sizeof(test_buf))
+            {
+                memcpy(test_buf, msg, len);
+                test_buf[1] ^= 0x10;
+                msg = test_buf;
+            }
+            /*endif*/
             break;
         }
         /*endswitch*/
@@ -7101,7 +7132,11 @@ SPAN_DECLARE(void) t30_hdlc_accept(void *user_data, const uint8_t *msg, int len,
     */
     if (!ok)
     {
-        span_log(&s->logging, SPAN_LOG_FLOW, "Bad HDLC CRC received\n");
+        if (s->v34_mode  &&  msg  &&  len >= 2)
+            span_log(&s->logging, SPAN_LOG_FLOW, "Bad HDLC CRC received (%d octets, %02X %02X)\n", len, msg[0], msg[1]);
+        else
+            span_log(&s->logging, SPAN_LOG_FLOW, "Bad HDLC CRC received\n");
+        /*endif*/
         if (s->phase != T30_PHASE_C_ECM_RX)
         {
             /* We either force a resend, or we wait until a resend occurs through a timeout. */
@@ -7129,12 +7164,20 @@ SPAN_DECLARE(void) t30_hdlc_accept(void *user_data, const uint8_t *msg, int len,
                     s->timer_t2_t4 > milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD))
                 {
                     /* The V.34 control channel never drops its carrier between frames, so
-                       there is no "carrier down" to start T4-dropped, and a corrupt response
-                       would cost the whole of T4. Repeat the command soon, unless a good
-                       response follows. The control channel is full duplex, and the far end
-                       answers a repeated command again. */
-                    span_log(&s->logging, SPAN_LOG_FLOW, "V.34: corrupt response, repeating the command in %dms unless a good one follows\n", DEFAULT_TIMER_T4_V34_BAD);
-                    s->timer_t2_t4 = milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD);
+                       there is no carrier drop to start T4-dropped (T.30 5.4.3.1), and a
+                       corrupt response would cost the whole of T4. A corrupt frame alone
+                       proves nothing: stray short frames are seen where the far end's
+                       control channel starts or its HDLC stream is cut, and a slow
+                       terminal may still be working on its response. Only a frame whose
+                       address and control octets survived, and say it is a final frame,
+                       marks the end of a response. Treat that as the carrier drop, and
+                       repeat the command after T4-dropped. Anything else leaves T4 to run. */
+                    if (len >= 3  &&  msg[0] == ADDRESS_FIELD  &&  msg[1] == CONTROL_FIELD_FINAL_FRAME)
+                    {
+                        span_log(&s->logging, SPAN_LOG_FLOW, "V.34: corrupt final frame, so the response is over. Repeating the command in %dms\n", DEFAULT_TIMER_T4_V34_BAD);
+                        s->timer_t2_t4 = milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD);
+                    }
+                    /*endif*/
                 }
                 /*endif*/
             }
