@@ -601,6 +601,18 @@ static void t33_tests(void)
 }
 /*- End of function --------------------------------------------------------*/
 
+static int chain_t38_version(int i, int dflt)
+{
+    char name[40];
+
+    snprintf(name, sizeof(name), "FAX_TESTS_T38_VERSION_%d", i);
+    if (getenv(name))
+        return atoi(getenv(name));
+    /*endif*/
+    return dflt;
+}
+/*- End of function --------------------------------------------------------*/
+
 int main(int argc, char *argv[])
 {
     int16_t silence[SAMPLES_PER_CHUNK];
@@ -1111,7 +1123,7 @@ int main(int argc, char *argv[])
             t38_gateway_set_fill_bit_removal(chain[i].node.t38_gateway_state, remove_fill_bits);
             t38_gateway_set_real_time_frame_handler(chain[i].node.t38_gateway_state, real_time_gateway_frame_handler, (void *) (intptr_t) i);
             t38_gateway_set_ecm_capability(chain[i].node.t38_gateway_state, use_ecm);
-            t38_set_t38_version(chain[i].t38_core_state, t38_version);
+            t38_set_t38_version(chain[i].t38_core_state, chain_t38_version(i, t38_version));
 
             if (i == 0)
             {
@@ -1329,7 +1341,8 @@ int main(int argc, char *argv[])
             fax_set_tep_mode(chain[i].node.fax_state, use_tep);
             break;
         case T38_FAX:
-            t38_set_t38_version(chain[i].t38_core_state, t38_version);
+            /* FAX_TESTS_T38_VERSION_n sets the T.38 version at chain position n, to test fallback */
+            t38_set_t38_version(chain[i].t38_core_state, chain_t38_version(i, t38_version));
             //t30_set_iaf_mode(chain[i].t30_state, T30_IAF_MODE_NO_FILL_BITS);
             switch (t38_transport)
             {
@@ -1749,6 +1762,15 @@ int main(int argc, char *argv[])
             fax_free(chain[i].node.fax_state);
             break;
         case T38_FAX:
+            {
+                int pri_tx;
+                int pri_rx;
+                int far_rate;
+                int active;
+
+                active = t38_terminal_get_v34_stats(chain[i].node.t38_state, &pri_tx, &pri_rx, &far_rate);
+                printf("V34STATS %d T38 terminal: v34=%d pri_tx=%d pri_rx=%d far_rate=%d\n", i, active, pri_tx, pri_rx, far_rate);
+            }
             t38_terminal_free(chain[i].node.t38_state);
             break;
         case TSB85_AUDIO_FAX:
