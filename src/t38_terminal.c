@@ -1275,7 +1275,8 @@ static int stream_ced(t38_terminal_state_t *s)
                     return delay;
                 /*endif*/
                 fe->v34_state = T38_V34_ANSAM_SENT;
-                delay = (fe->t38.pace_transmission)  ?  3000000  :  0;
+                /* This is a wait for the far end, so it applies without pacing too. A cm-message cuts it short. */
+                delay = 3000000;
             }
             else
             {
@@ -1292,6 +1293,7 @@ static int stream_ced(t38_terminal_state_t *s)
                 t38_v34_fallback(s, "no CM after ANSam");
             /*endif*/
             fe->timed_step = fe->queued_timed_step;
+            fe->queued_timed_step = T38_TIMED_STEP_NONE;
             if (front_end_status(s, T30_FRONT_END_SEND_STEP_COMPLETE) < 0)
                 return -1;
             /*endif*/
