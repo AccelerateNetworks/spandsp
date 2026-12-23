@@ -529,6 +529,21 @@ SPAN_DECLARE(both_ways_line_model_state_t *) both_ways_line_model_init(int model
 
     s->line1.bulk_delay = 8;
     s->line2.bulk_delay = 8;
+    /* LINE_MODEL_BULK_DELAY=samples: one way delay of each direction (up to 7999), e.g.
+       1176 for the 147 ms each way of a PSTN loop call */
+    if (getenv("LINE_MODEL_BULK_DELAY"))
+    {
+        int delay;
+
+        delay = atoi(getenv("LINE_MODEL_BULK_DELAY"));
+        if (delay >= 1  &&  delay < 8000)
+        {
+            s->line1.bulk_delay = delay;
+            s->line2.bulk_delay = delay;
+        }
+        /*endif*/
+    }
+    /*endif*/
 
     s->line1.bulk_delay_ptr = 0;
     s->line2.bulk_delay_ptr = 0;
