@@ -1123,8 +1123,12 @@ SPAN_DECLARE(int) v8_rx(v8_state_t *s, const int16_t *amp, int len)
             break;
         case V8_HEARD_ANSAM:
             /* We have heard the ANSam or ANSam/ signal, but we still need to wait for the
-               end of the Te timeout period to comply with the spec. */
-            if ((s->ci_timer -= len) <= 0)
+               end of the Te timeout period to comply with the spec. A gateway also waits
+               until it knows what CM the far side wants sent (v8_continue). */
+            if (s->ci_timer > 0)
+                s->ci_timer -= len;
+            /*endif*/
+            if (s->ci_timer <= 0  &&  (!s->parms.gateway_mode  ||  s->proceed))
             {
                 v8_decode_init(s);
                 s->negotiation_timer = milliseconds_to_samples(5000);
@@ -1133,6 +1137,13 @@ SPAN_DECLARE(int) v8_rx(v8_state_t *s, const int16_t *amp, int len)
                 send_cm_jm(s);
                 s->fsk_tx_on = true;
                 s->state = V8_CM_ON;
+            }
+            /*endif*/
+            if (s->state == V8_HEARD_ANSAM  &&  s->parms.gateway_mode  &&  !s->proceed)
+            {
+                /* Nothing goes out until the gateway knows the CM to send */
+                residual_samples = 0;
+                break;
             }
             /*endif*/
             /* Fall through */

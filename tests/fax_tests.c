@@ -192,7 +192,8 @@ typedef struct
     double ratio;
 } clock_skew_t;
 
-static clock_skew_t clock_skew[2];
+/* One per chain element that sends audio. The two ends of each audio path get opposite offsets. */
+static clock_skew_t clock_skew[7];
 
 static void clock_skew_init(clock_skew_t *c, double ppm)
 {
@@ -989,8 +990,9 @@ int main(int argc, char *argv[])
     /*endif*/
 
     printf("Using T.38 version %d\n", t38_version);
-    clock_skew_init(&clock_skew[0], clock_offset_ppm);
-    clock_skew_init(&clock_skew[1], -clock_offset_ppm);
+    for (i = 0;  i < 7;  i++)
+        clock_skew_init(&clock_skew[i], 0.0);
+    /*endfor*/
     if (use_ecm)
         printf("Using ECM\n");
     /*endif*/
@@ -1239,6 +1241,22 @@ int main(int argc, char *argv[])
             exit(2);
         }
         /*endif*/
+    }
+    /*endfor*/
+
+    /* -O: offset the sample clock at the two ends of every audio path in opposite directions */
+    for (i = 0;  i < chain_elements;  i++)
+    {
+        for (j = 0;  j < chain_elements;  j++)
+        {
+            if (j != i  &&  chain[i].path.audio_in_buf == &chain[j].audio_buf[0])
+            {
+                clock_skew_init(&clock_skew[i], (i < j)  ?  clock_offset_ppm  :  -clock_offset_ppm);
+                break;
+            }
+            /*endif*/
+        }
+        /*endfor*/
     }
     /*endfor*/
 
@@ -1570,7 +1588,7 @@ int main(int argc, char *argv[])
                     /*endif*/
                 }
                 /*endif*/
-                if (clock_offset_ppm != 0.0  &&  i < 2)
+                if (clock_offset_ppm != 0.0)
                 {
                     /* Make sure there is a full block to resample */
                     if (chain[i].path.audio_out_buf->len < SAMPLES_PER_CHUNK)
@@ -1722,7 +1740,7 @@ int main(int argc, char *argv[])
                 }
                 /*endif*/
                 chain[i].path.audio_out_buf->len = t38_gateway_tx(chain[i].node.t38_gateway_state, chain[i].path.audio_out_buf->amp, SAMPLES_PER_CHUNK);
-                if (!use_transmit_on_idle)
+                if (!use_transmit_on_idle  ||  clock_offset_ppm != 0.0)
                 {
                     if (chain[i].path.audio_out_buf->len < SAMPLES_PER_CHUNK)
                     {
@@ -1731,6 +1749,9 @@ int main(int argc, char *argv[])
                     }
                     /*endif*/
                 }
+                /*endif*/
+                if (clock_offset_ppm != 0.0)
+                    clock_skew_process(&clock_skew[i], chain[i].path.audio_out_buf->amp, chain[i].path.audio_out_buf->len);
                 /*endif*/
                 if (feedback_audio)
                 {

@@ -1275,8 +1275,11 @@ static int stream_ced(t38_terminal_state_t *s)
                     return delay;
                 /*endif*/
                 fe->v34_state = T38_V34_ANSAM_SENT;
-                /* This is a wait for the far end, so it applies without pacing too. A cm-message cuts it short. */
-                delay = 3000000;
+                /* This is a wait for the far end, so it applies without pacing too. A cm-message cuts it short.
+                   An audio V.8 caller behind a gateway sends CM only after it has recognised ANSam and waited
+                   Te, and the gateway passes it on only once it has heard it twice: often 3s or more. A V.8
+                   answerer sends ANSam for up to 5s waiting for CM (V.8 8.2), so wait that long. */
+                delay = 5000000;
             }
             else
             {
