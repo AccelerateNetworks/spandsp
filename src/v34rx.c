@@ -1467,6 +1467,29 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
         return;
     }
     /*endif*/
+    if (!s->duplex  &&  s->stage == V34_RX_STAGE_INFO0  &&  !s->hdx_info0_seen)
+    {
+        /* V.34/12.2.1.3.1, 12.2.1.4.1, 12.2.2.3.1, 12.2.2.4.1: the far end's tone before a
+           good INFO0 means its INFO0 was missed altogether, so ask for it again. INFO0
+           itself never has a long run without phase reversals. A bad CRC does the same,
+           below. Allow a whole second, so the echo of our own tone, before the far end's
+           INFO0 has arrived, is not taken for it. */
+        if (bit == 0  &&  s->signal_present)
+        {
+            if (++s->hdx_info0_tone_run == 600)
+            {
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - tone but no INFO0, so INFO0 was missed\n");
+                s->received_event = V34_EVENT_INFO0_BAD;
+            }
+            /*endif*/
+        }
+        else
+        {
+            s->hdx_info0_tone_run = 0;
+        }
+        /*endif*/
+    }
+    /*endif*/
     if (!s->duplex
         &&
         (s->stage == V34_RX_STAGE_TONE_A
@@ -1610,6 +1633,23 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
         s->crc = crc_itu16_bits(bit, 1, s->crc);
         if (s->bit_count++ == s->target_bits)
         {
+#if defined(V34_TEST_HOOKS)
+            if (!s->duplex
+                &&
+                s->crc == 0
+                &&
+                (s->test_bad_info0 & ((s->calling_party)  ?  1  :  2))
+                &&
+                !s->test_info0_corrupted
+                &&
+                (s->stage == V34_RX_STAGE_INFO0  ||  s->stage == V34_RX_STAGE_TONE_A  ||  s->stage == V34_RX_STAGE_TONE_B))
+            {
+                span_log(s->logging, SPAN_LOG_FLOW, "Rx - test: failing the CRC of this INFO0\n");
+                s->test_info0_corrupted = true;
+                s->crc ^= 0x1234;
+            }
+            /*endif*/
+#endif
             span_log(s->logging, SPAN_LOG_FLOW, "Rx - info CRC result 0x%x\n", s->crc);
             V34_DEBUG_PRINTF("Rx bit CRC result 0x%X\n", s->crc);
             V34_DEBUG_PRINTF("Rx 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X\n",
@@ -1633,6 +1673,14 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                     s->stage = (s->calling_party)  ?   V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
                     s->received_event = V34_EVENT_INFO0_OK;
                     s->hdx_info0_seen = true;
+                    if (!s->duplex  &&  ++s->hdx_info0_count >= 2  &&  !s->info0_acknowledgement)
+                    {
+                        /* V.34/12.2.1.3.1, 12.2.1.4.1, 12.2.2.3.1, 12.2.2.4.1: INFO0 again,
+                           not acknowledging ours, so the far end did not get ours */
+                        span_log(s->logging, SPAN_LOG_FLOW, "Rx - INFO0 repeated by the far end, which did not get ours\n");
+                        s->hdx_info0_repeat_req = true;
+                    }
+                    /*endif*/
                     break;
                 case V34_RX_STAGE_INFOH:
                     process_rx_infoh(s, &s->infoh, s->info_buf);
@@ -5244,6 +5292,9 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.stage = V34_RX_STAGE_INFO0;
     s->rx.hdx_info0_seen = false;
     s->rx.hdx_far_tone_seen = false;
+    s->rx.hdx_info0_count = 0;
+    s->rx.hdx_info0_repeat_req = false;
+    s->rx.hdx_info0_tone_run = 0;
     s->rx.hdx_signal_bits = 0;
     s->rx.hdx_restarts_seen = 0;
     s->rx.hdx_p3_watch = false;
@@ -5254,6 +5305,21 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     /* V34_TEST_REJECT_TRN=n: the half-duplex recipient treats its first n TRNs as
        unsatisfactory (V.34/12.3.3) */
     s->rx.test_trn_rejects = (getenv("V34_TEST_REJECT_TRN"))  ?  atoi(getenv("V34_TEST_REJECT_TRN"))  :  0;
+    /* V34_TEST_BAD_INFO0=caller|answerer|both: that half-duplex modem fails the CRC of the
+       first INFO0 it receives, so phase 2 has to recover (V.34/12.2.1.3.1, 12.2.1.4.1) */
+    s->rx.test_bad_info0 = 0;
+    s->rx.test_info0_corrupted = false;
+    if (getenv("V34_TEST_BAD_INFO0"))
+    {
+        if (strcmp(getenv("V34_TEST_BAD_INFO0"), "caller") == 0)
+            s->rx.test_bad_info0 = 1;
+        else if (strcmp(getenv("V34_TEST_BAD_INFO0"), "answerer") == 0)
+            s->rx.test_bad_info0 = 2;
+        else
+            s->rx.test_bad_info0 = 3;
+        /*endif*/
+    }
+    /*endif*/
 #endif
     /* The first info message is INFO0, in both half and full duplex modes (V.34/11.2 and 12.2) */
     s->rx.target_bits = 49 - (4 + 8 + 4);

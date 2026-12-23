@@ -158,6 +158,8 @@ enum v34_tx_stages_e
     V34_TX_STAGE_HDX_SECOND_TONE_WAIT,
     /*! \brief Source: tone after L2, until INFOh is received */
     V34_TX_STAGE_HDX_POST_L2_TONE,
+    /*! \brief Half-duplex phase 2: INFO0 again, as error recovery */
+    V34_TX_STAGE_HDX_INFO0_REPEAT,
 
     /*! \brief Half-duplex control channel stages */
     /*! \brief Sh and !Sh are being transmitted */
@@ -397,6 +399,9 @@ typedef struct
     bool infoh_request_trn16;
     /*! \brief Test hook: the first tone B/A phase reversal has been left out */
     bool test_reversal_skipped;
+    /*! \brief Half-duplex phase 2: INFO0 frames sent again, because one end did not
+               receive the other's INFO0 (V.34/12.2.1.3.1, 12.2.1.4.1, 12.2.2.3.1, 12.2.2.4.1) */
+    int hdx_info0_repeats;
     /*! \brief Half-duplex: times phase 3 has been started again, because the recipient
                sent its tone instead of PPh (V.34/12.3.3) */
     int hdx_p3_retries;
@@ -1053,6 +1058,17 @@ typedef struct
     bool hdx_info0_seen;
     /*! \brief Half-duplex phase 2: the far end's tone has been seen */
     bool hdx_far_tone_seen;
+    /*! \brief Half-duplex phase 2: good INFO0 frames received */
+    int hdx_info0_count;
+    /*! \brief Half-duplex phase 2: the far end has sent INFO0 again without acknowledging
+               ours (bit 28 clear), so it did not get ours, and we must repeat INFO0 too */
+    bool hdx_info0_repeat_req;
+    /*! \brief Half-duplex phase 2: steady tone, in info bits, before INFO0 has been received */
+    int hdx_info0_tone_run;
+    /*! \brief Test hook: which modem fails the CRC of the first INFO0 it receives
+               (1 = calling, 2 = answering, 3 = both), and whether that has been done */
+    int test_bad_info0;
+    bool test_info0_corrupted;
     /*! \brief Half-duplex phase 2: consecutive info bits received with the signal present,
                used to spot the recipient restarting its tone and phase reversal */
     int hdx_signal_bits;

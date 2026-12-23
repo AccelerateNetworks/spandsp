@@ -1867,6 +1867,101 @@ static __inline__ bool hdx_is_source(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+static complex_sig_t get_hdx_info0_repeat_baud(v34_state_t *s)
+{
+    int bit;
+    complex_sig_t last;
+
+    /* Half-duplex phase 2 error recovery (V.34/12.2.1.3.1, 12.2.1.4.1, 12.2.2.3.1 and
+       12.2.2.4.1): INFO0 over and over, until we have the far end's INFO0, and know it has
+       ours, from bit 28 of its INFO0 or from its tone. Then finish the INFO0 in progress,
+       and carry on with our tone, as after the first INFO0. */
+    bit = get_data_bit(&s->tx);
+    if (s->tx.txptr >= s->tx.txbits)
+    {
+        if (s->rx.hdx_info0_seen  &&  (s->rx.info0_acknowledgement  ||  s->rx.hdx_far_tone_seen))
+        {
+            span_log(&s->logging,
+                     SPAN_LOG_FLOW,
+                     "Tx - INFO0 exchanged after %d repeats (far end %s), tone follows\n",
+                     s->tx.hdx_info0_repeats,
+                     (s->rx.info0_acknowledgement)  ?  "acknowledged ours"  :  "sent its tone");
+            s->rx.stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
+            s->rx.received_event = V34_EVENT_INFO0_OK;
+            s->rx.hdx_far_tone_seen = false;
+            s->rx.hdx_info0_repeat_req = false;
+            s->rx.persistence1 = 0;
+            s->rx.persistence2 = 0;
+            last = s->tx.lastbit;
+            initial_ab_not_ab_baud_init(s);
+            /* Keep the phase of the carrier, so the start of the tone is not a reversal */
+            s->tx.lastbit = last;
+        }
+        else
+        {
+            s->tx.hdx_info0_repeats++;
+            s->tx.info0_acknowledgement = s->rx.hdx_info0_seen;
+            s->tx.txbits = info0_sequence_tx(&s->tx);
+            s->tx.txbits = (s->tx.txbits + 7) & ~7;
+            s->tx.txptr = 0;
+        }
+        /*endif*/
+    }
+    /*endif*/
+    if (bit)
+        s->tx.lastbit.re = -s->tx.lastbit.re;
+    /*endif*/
+    return s->tx.lastbit;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_info0_repeat_init(v34_state_t *s, const char *why)
+{
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - %s, so INFO0 again (V.34/12.2.%d.%d.1)\n", why, (hdx_is_source(s) == s->calling_party)  ?  1  :  2, (s->calling_party)  ?  3  :  4);
+    s->tx.hdx_info0_repeats++;
+    /* Bit 28 says whether we have the far end's INFO0 */
+    s->tx.info0_acknowledgement = s->rx.hdx_info0_seen;
+    s->tx.txbits = info0_sequence_tx(&s->tx);
+    s->tx.txbits = (s->tx.txbits + 7) & ~7;
+    s->tx.txptr = 0;
+    s->tx.current_modulator = V34_MODULATION_CC;
+    s->tx.stage = V34_TX_STAGE_HDX_INFO0_REPEAT;
+    s->tx.current_getbaud = get_hdx_info0_repeat_baud;
+    s->tx.tone_duration = 0;
+    /* Look for the far end's INFO0 (again), and then its tone */
+    s->rx.hdx_info0_repeat_req = false;
+    s->rx.hdx_far_tone_seen = false;
+    s->rx.hdx_info0_tone_run = 0;
+    if (s->rx.received_event == V34_EVENT_INFO0_BAD)
+        s->rx.received_event = V34_EVENT_NONE;
+    /*endif*/
+    s->rx.stage = (!s->rx.hdx_info0_seen)  ?  V34_RX_STAGE_INFO0  :  (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
+    s->rx.target_bits = 49 - (4 + 8 + 4);
+    s->rx.persistence1 = 0;
+    s->rx.persistence2 = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static bool hdx_info0_trouble(v34_state_t *s)
+{
+    /* Before L1/L2, either our INFO0 failed (or never came) at the far end, which then
+       repeats its INFO0 without acknowledging ours, or the far end's failed here */
+    if (s->rx.hdx_info0_repeat_req)
+    {
+        hdx_info0_repeat_init(s, "the far end did not get our INFO0");
+        return true;
+    }
+    /*endif*/
+    if (!s->rx.hdx_info0_seen  &&  s->rx.received_event == V34_EVENT_INFO0_BAD)
+    {
+        hdx_info0_repeat_init(s, "the far end's INFO0 was not received");
+        return true;
+    }
+    /*endif*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
 static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
 {
     /* Half-duplex phase 2 (V.34/12.2). The source modem is the one which sends L1/L2 and
@@ -1876,6 +1971,9 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
     switch (s->tx.stage)
     {
     case V34_TX_STAGE_HDX_FIRST_TONE:
+        if (hdx_info0_trouble(s))
+            return get_hdx_info0_repeat_baud(s);
+        /*endif*/
         ++s->tx.tone_duration;
         if (hdx_is_source(s))
         {
@@ -1946,6 +2044,17 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
     case V34_TX_STAGE_HDX_WAIT_L2:
         /* V.34/12.2.1.2.5 and 12.2.2.1.5: receive L1 for 160ms and L2 for no more than
            500ms, then send tone again */
+        if (s->rx.received_event != V34_EVENT_REVERSAL_1
+            &&
+            s->rx.received_event != V34_EVENT_L2_SEEN
+            &&
+            hdx_info0_trouble(s))
+        {
+            /* We reversed our tone, but the source is sending INFO0 again: it did not get
+               ours */
+            return get_hdx_info0_repeat_baud(s);
+        }
+        /*endif*/
         ++s->tx.tone_duration;
         if (s->rx.received_event != V34_EVENT_REVERSAL_1
             &&
@@ -4148,6 +4257,7 @@ static int v34_tx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_
     s->tx.high_carrier = high_carrier;
     s->tx.hold_count = 0;
     s->tx.hdx_restarts = 0;
+    s->tx.hdx_info0_repeats = 0;
     s->tx.hdx_p3_retries = 0;
 
     s->tx.v34_carrier_phase_rate = dds_phase_ratef(carrier_frequency(s->tx.baud_rate, s->tx.high_carrier));
