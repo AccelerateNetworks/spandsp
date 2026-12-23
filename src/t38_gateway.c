@@ -416,7 +416,13 @@ static int set_next_tx_type(t38_gateway_state_t *s)
         fax_modems_set_rx_active(t, true);
         break;
     case T38_IND_V8_ANSAM:
-        t->tx_bit_rate = 300;
+        /* This gateway does not relay V.8 or V.34 yet. Play CED, so a V.34 caller on the
+           audio side goes straight to V.21, rather than sending CM that cannot be answered. */
+        span_log(&s->logging, SPAN_LOG_FLOW, "V.8 ANSam indicator. Playing CED (no V.34 relay)\n");
+        t->tx_bit_rate = 0;
+        fax_modems_start_slow_modem(t, FAX_MODEM_CED_TONE_TX);
+        fax_modems_set_next_tx_handler(t, (span_tx_handler_t) NULL, NULL);
+        fax_modems_set_rx_active(t, true);
         break;
     case T38_IND_V8_SIGNAL:
         t->tx_bit_rate = 300;
