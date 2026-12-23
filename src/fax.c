@@ -534,6 +534,8 @@ static void v8_begin(fax_state_t *s)
     v8_parms.jm_cm.pstn_access = 0;
     v8_parms.jm_cm.nsf = -1;
     v8_parms.jm_cm.t66 = -1;
+    /* No V.92 sequence before CM. A FAX answerer does not expect one. */
+    v8_parms.v92 = -1;
     v8_restart(&s->v8, s->t30.calling_party, &v8_parms);
     span_log_set_level(v8_get_logging_state(&s->v8), span_log_get_level(&s->logging));
     span_log_set_message_handler(v8_get_logging_state(&s->v8), s->logging.span_message, s->logging.user_data);
@@ -1098,6 +1100,8 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party)
     v8_parms.jm_cm.pstn_access = 0;
     v8_parms.jm_cm.nsf = -1;
     v8_parms.jm_cm.t66 = -1;
+    /* No V.92 sequence before CM. A FAX answerer does not expect one. */
+    v8_parms.v92 = -1;
     v8_restart(&s->v8, calling_party, &v8_parms);
 #if defined(SPANDSP_SUPPORT_V34)
     /* With V.34 support, V.8 starts when the line is first used, as the call function
@@ -1196,6 +1200,8 @@ SPAN_DECLARE(fax_state_t *) fax_init(fax_state_t *s, bool calling_party)
     v8_parms.jm_cm.pstn_access = 0;
     v8_parms.jm_cm.nsf = -1;
     v8_parms.jm_cm.t66 = -1;
+    /* No V.92 sequence before CM. A FAX answerer does not expect one. */
+    v8_parms.v92 = -1;
     v8_init(&s->v8, calling_party, &v8_parms, v8_handler, s);
     fax_restart(s, calling_party);
     return s;
