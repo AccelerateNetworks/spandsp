@@ -165,6 +165,8 @@ enum
 
 static void fax_set_rx_type(void *user_data, int type, int bit_rate, int short_train, int use_hdlc);
 static void fax_set_tx_type(void *user_data, int type, int bit_rate, int short_train, int use_hdlc);
+static void v8_begin(fax_state_t *s, bool send_ci);
+static void v8_ci_listen_start(fax_state_t *s);
 
 static void v34_fallback(fax_state_t *s)
 {
@@ -173,8 +175,30 @@ static void v34_fallback(fax_state_t *s)
     span_log(&s->logging, SPAN_LOG_FLOW, "No V.34. Continuing with the V.17, V.29 and V.27ter modems\n");
     s->v34_phase = FAX_V34_OFF;
     t30_set_v34_mode(&s->t30, false);
-    /* V.8 has failed or been skipped, so DIS must not invite a CI */
-    t30_set_v8_offered(&s->t30, false);
+    if (s->v8.got_cm_jm)
+    {
+        /* V.8 itself worked (CM or JM was heard), but it did not lead to V.34. A CI
+           would only do the same again. */
+        s->v8_ci_tried = true;
+        s->v8_ci_answered = true;
+    }
+    /*endif*/
+    if (!s->t30.calling_party  &&  !s->v8_ci_answered  &&  getenv("SPANDSP_V8_NO_CI_LISTEN") == NULL)
+    {
+        /* T.30 6.1.3 and 6.1.4: after the ANSam time-out the answerer carries on at
+           300bit/s, with the V.8 bit set in DIS, and a CI from the caller restarts V.8.
+           V.8 may be calling us from inside itself, so restart it from fax_rx. */
+        t30_set_v8_offered(&s->t30, true);
+        span_log(&s->logging, SPAN_LOG_FLOW, "DIS keeps the V.8 bit. Listening for CI\n");
+        s->v8_ci_listen = true;
+        s->v8_ci_event = V8_STATUS_FAILED;
+    }
+    else
+    {
+        /* V.8 has failed or been skipped, so DIS must not invite a CI */
+        t30_set_v8_offered(&s->t30, false);
+    }
+    /*endif*/
     s->modems.current_tx_type = -1;
     if (s->v8_v21_listen  &&  s->last_rx_type[0] == T30_MODEM_V21)
     {
@@ -430,6 +454,9 @@ static void v34_start(fax_state_t *s, bool source)
     s->v34_preamble_bits = 0;
     hdlc_rx_init(&s->modems.hdlc_rx, false, true, 2, fax_modems_hdlc_accept, &s->modems);
     s->v34_phase = FAX_V34_ACTIVE;
+    /* The modem runs from now on, whether or not T.30 has anything to send. After a CI
+       (T.30 6.1.4) T.30 is waiting for a frame, and has no transmitter running. */
+    s->modems.transmit = true;
     t30_set_v34_mode(&s->t30, true);
 }
 /*- End of function --------------------------------------------------------*/
@@ -451,6 +478,41 @@ static void fax_hdlc_accept(void *user_data, const uint8_t *msg, int len, int ok
         v34_fallback(s);
     }
     /*endif*/
+    if (s->v34_phase == FAX_V34_OFF  &&  len >= 3  &&  ok)
+    {
+        if (s->v8_ci_listen)
+        {
+            /* The caller has answered our DIS at 300bit/s, so V.8 will not happen now */
+            span_log(&s->logging, SPAN_LOG_FLOW, "No CI. Stopped listening for it\n");
+            s->v8_ci_listen = false;
+        }
+        else if (s->t30.calling_party
+                 &&
+                 !s->v8_ci_tried
+                 &&
+                 (s->v8_ci_on_dis  ||  getenv("SPANDSP_V8_CI_ON_DIS"))
+                 &&
+                 (s->t30.supported_modems & T30_SUPPORT_V34HDX)
+                 &&
+                 s->t30.ecm_allowed
+                 &&
+                 len >= 4
+                 &&
+                 msg[2] == T30_DIS
+                 &&
+                 (msg[3] & 0x20))
+        {
+            /* T.30 6.1.4: a DIS with bit 6 (V.8 capabilities) set, while we are at
+               300bit/s. Send CI to start V.8 again, and keep this DIS from T.30. If no
+               ANSam comes, the answerer sends DIS again, and T.30 answers that one. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "DIS has the V.8 bit. Sending CI to start V.8 (T.30 6.1.4)\n");
+            s->v8_ci_tried = true;
+            v8_begin(s, true);
+            return;
+        }
+        /*endif*/
+    }
+    /*endif*/
     t30_hdlc_accept(user_data, msg, len, ok);
 }
 /*- End of function --------------------------------------------------------*/
@@ -463,6 +525,13 @@ static void v8_handler(void *user_data, v8_parms_t *result)
     s = (fax_state_t *) user_data;
     span_log(&s->logging, SPAN_LOG_FLOW, "V.8 report received - %d\n", result->status);
 #if defined(SPANDSP_SUPPORT_V34)
+    if (s->v34_phase == FAX_V34_OFF  &&  s->v8_ci_listen)
+    {
+        /* Acted on in fax_rx, once V.8 has returned */
+        s->v8_ci_event = result->status;
+        return;
+    }
+    /*endif*/
     if (s->v34_phase != FAX_V34_V8)
         return;
     /*endif*/
@@ -502,7 +571,7 @@ static void v8_handler(void *user_data, v8_parms_t *result)
 /*- End of function --------------------------------------------------------*/
 
 #if defined(SPANDSP_SUPPORT_V34)
-static void v8_begin(fax_state_t *s)
+static void v8_begin(fax_state_t *s, bool send_ci)
 {
     v8_parms_t v8_parms;
 
@@ -518,6 +587,14 @@ static void v8_begin(fax_state_t *s)
        document to send. */
     memset(&v8_parms, 0, sizeof(v8_parms));
     v8_parms.modem_connect_tone = MODEM_CONNECT_TONES_ANSAM_PR;
+    if (!s->t30.calling_party  &&  !s->v8_ci_answered  &&  getenv("SPANDSP_V8_ANSWER_PLAIN_ANS"))
+    {
+        /* Test hook: answer with plain ANS (or with no tone, if set to "none"), as a FAX
+           machine that does V.8 only after a CI */
+        v8_parms.modem_connect_tone = (strcmp(getenv("SPANDSP_V8_ANSWER_PLAIN_ANS"), "none") == 0)  ?  MODEM_CONNECT_TONES_NONE  :  MODEM_CONNECT_TONES_ANS_PR;
+    }
+    /*endif*/
+    v8_parms.send_ci = send_ci;
     v8_parms.jm_cm.call_function = (s->t30.tx_file[0])  ?  V8_CALL_T30_TX  :  V8_CALL_T30_RX;
     v8_parms.jm_cm.modulations = V8_MOD_V21 | V8_MOD_V34HDX;
     if (s->t30.supported_modems & T30_SUPPORT_V27TER)
@@ -557,7 +634,66 @@ static void v8_begin(fax_state_t *s)
         s->v8_v21_listen = true;
     }
     /*endif*/
-    span_log(&s->logging, SPAN_LOG_FLOW, "Starting V.8, offering V.34 half-duplex\n");
+    span_log(&s->logging, SPAN_LOG_FLOW, "Starting V.8%s, offering V.34 half-duplex\n", (send_ci)  ?  " with CI"  :  "");
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v8_ci_listen_start(fax_state_t *s)
+{
+    v8_parms_t v8_parms;
+
+    /* Run V.8 as an answerer, but only its receiver, to spot a CI. Nothing is sent
+       until one comes. DIS already has the V.8 bit: rebuilding DIS here would lose the
+       bits T.30 has edited in since (such as ready to receive). */
+    memset(&v8_parms, 0, sizeof(v8_parms));
+    v8_parms.modem_connect_tone = MODEM_CONNECT_TONES_ANSAM_PR;
+    v8_parms.jm_cm.call_function = V8_CALL_T30_RX;
+    v8_parms.jm_cm.modulations = V8_MOD_V21 | V8_MOD_V34HDX;
+    v8_parms.jm_cm.protocols = V8_PROTOCOL_NONE;
+    v8_parms.jm_cm.nsf = -1;
+    v8_parms.jm_cm.t66 = -1;
+    v8_parms.v92 = -1;
+    v8_restart(&s->v8, false, &v8_parms);
+    s->v8_ci_listen = true;
+    s->v8_ci_event = -1;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v8_ci_listen_rx(fax_state_t *s, const int16_t amp[], int len)
+{
+    if (s->v8_ci_event != V8_STATUS_FAILED)
+        v8_rx(&s->v8, amp, len);
+    /*endif*/
+    switch (s->v8_ci_event)
+    {
+    case -1:
+        break;
+    case V8_STATUS_CALL_FUNCTION_RECEIVED:
+        if (getenv("SPANDSP_V8_IGNORE_CI"))
+        {
+            /* Test hook: a FAX that sets the V.8 bit in DIS, but does nothing with CI */
+            span_log(&s->logging, SPAN_LOG_FLOW, "CI heard, and ignored (test)\n");
+            v8_ci_listen_start(s);
+            break;
+        }
+        /*endif*/
+        /* T.30 6.1.4: CI while we wait for an answer to DIS. Send ANSam again, and
+           do V.8. */
+        span_log(&s->logging, SPAN_LOG_FLOW, "CI heard. Starting V.8 again with ANSam (T.30 6.1.4)\n");
+        s->v8_ci_listen = false;
+        s->v8_ci_answered = true;
+        v8_begin(s, false);
+        break;
+    case V8_STATUS_FAILED:
+    case V8_STATUS_NON_V8_CALL:
+        /* V.8's own CM time-out. Keep listening. */
+        v8_ci_listen_start(s);
+        break;
+    default:
+        s->v8_ci_event = -1;
+        break;
+    }
+    /*endswitch*/
 }
 /*- End of function --------------------------------------------------------*/
 #endif
@@ -612,7 +748,10 @@ SPAN_DECLARE(int) fax_rx(fax_state_t *s, int16_t *amp, int len)
     /*endfor*/
 #if defined(SPANDSP_SUPPORT_V34)
     if (s->v34_phase == FAX_V34_V8_PENDING)
-        v8_begin(s);
+        v8_begin(s, false);
+    /*endif*/
+    if (s->v34_phase == FAX_V34_OFF  &&  s->v8_ci_listen)
+        v8_ci_listen_rx(s, amp, len);
     /*endif*/
     if (s->v34_phase == FAX_V34_V8  ||  (s->v34_phase == FAX_V34_ACTIVE  &&  !s->v8_tx_done))
     {
@@ -713,7 +852,7 @@ SPAN_DECLARE(int) fax_tx(fax_state_t *s, int16_t *amp, int max_len)
     len = 0;
 #if defined(SPANDSP_SUPPORT_V34)
     if (s->v34_phase == FAX_V34_V8_PENDING)
-        v8_begin(s);
+        v8_begin(s, false);
     /*endif*/
     if (s->v34_phase == FAX_V34_V8  ||  (s->v34_phase == FAX_V34_ACTIVE  &&  !s->v8_tx_done))
     {
@@ -1066,6 +1205,12 @@ SPAN_DECLARE(void) fax_set_v8_cm_on_answer_tone(fax_state_t *s, bool on)
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(void) fax_set_v8_ci_on_dis(fax_state_t *s, bool on)
+{
+    s->v8_ci_on_dis = on;
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(void) fax_set_transmit_on_idle(fax_state_t *s, int transmit_on_idle)
 {
     s->modems.transmit_on_idle = transmit_on_idle;
@@ -1123,6 +1268,10 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party)
        depends on whether there is a document to send */
     s->v34_phase = FAX_V34_V8_PENDING;
     s->v8_tx_done = false;
+    s->v8_ci_tried = false;
+    s->v8_ci_listen = false;
+    s->v8_ci_answered = false;
+    s->v8_ci_event = -1;
     t30_set_v34_mode(&s->t30, false);
 #endif
     t30_restart(&s->t30, calling_party);

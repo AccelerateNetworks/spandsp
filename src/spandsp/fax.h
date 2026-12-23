@@ -89,6 +89,16 @@ SPAN_DECLARE(void) fax_set_transmit_on_idle(fax_state_t *s, int transmit_on_idle
 #define SPANDSP_HAS_V8_CM_ON_ANS 1
 SPAN_DECLARE(void) fax_set_v8_cm_on_answer_tone(fax_state_t *s, bool on);
 
+/*! Select whether a calling FAX, after V.8 has not happened (plain ANS, or no answer
+    tone), sends CI to start V.8 when the answering FAX's DIS has the V.8 capability bit
+    set (T.30 6.1.4). If the answerer does not answer the CI with ANSam, T.30 carries on
+    with its next DIS.
+    \brief Select CI on a DIS with the V.8 bit.
+    \param s The FAX context.
+    \param on True to send CI. */
+SPAN_DECLARE(void) fax_set_v8_ci_on_dis(fax_state_t *s, bool on);
+#define SPANDSP_HAS_V8_CI_ON_DIS 1
+
 /*! Select whether talker echo protection tone will be sent for the image modems.
     \brief Select whether TEP will be sent for the image modems.
     \param s The FAX context.

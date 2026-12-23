@@ -87,6 +87,18 @@ struct fax_state_s
     bool v8_probe;
     /*! \brief True to send CM after plain ANS too (V.34 first) */
     bool v8_cm_on_ans;
+    /*! \brief Calling side: true to send CI when a DIS has the V.8 bit (T.30 6.1.4) */
+    bool v8_ci_on_dis;
+    /*! \brief Calling side: CI has been tried in this call */
+    bool v8_ci_tried;
+    /*! \brief Answering side: V.8 fell back, DIS still has the V.8 bit, and V.8 listens
+               for CI, which restarts it with ANSam (T.30 6.1.3 and 6.1.4) */
+    bool v8_ci_listen;
+    /*! \brief Answering side: what V.8 reported while listening for CI, acted on once
+               it has returned */
+    int v8_ci_event;
+    /*! \brief Answering side: V.8 has been restarted by a CI */
+    bool v8_ci_answered;
 #endif
 
     /*! \brief Error and flow logging control */
