@@ -7603,6 +7603,23 @@ SPAN_DECLARE(void) t30_remote_interrupts_allowed(t30_state_t *s, int state)
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(void) t30_v8_answer_again(t30_state_t *s)
+{
+    /* T.30 6.1.4: the caller sent CI while we waited for an answer to DIS, so V.8
+       starts again with ANSam. Go back to phase A, as at the start of the call, so
+       DIS goes again once V.8 has finished, whether that leads to V.34 or not. */
+    span_log(&s->logging, SPAN_LOG_FLOW, "CI received. Back to phase A for V.8\n");
+    timer_t2_t4_stop(s);
+    s->timer_t0_t1 = milliseconds_to_samples(DEFAULT_TIMER_T1);
+    s->next_phase = T30_PHASE_IDLE;
+    s->rx_signal_present = false;
+    s->rx_trained = false;
+    s->rx_frame_received = false;
+    set_state(s, T30_STATE_ANSWERING);
+    set_phase(s, T30_PHASE_A_CED);
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(int) t30_restart(t30_state_t *s, bool calling_party)
 {
     release_resources(s);

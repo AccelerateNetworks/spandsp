@@ -683,6 +683,7 @@ static void v8_ci_listen_rx(fax_state_t *s, const int16_t amp[], int len)
         s->v8_ci_listen = false;
         s->v8_ci_answered = true;
         v8_begin(s, false);
+        t30_v8_answer_again(&s->t30);
         break;
     case V8_STATUS_FAILED:
     case V8_STATUS_NON_V8_CALL:
@@ -1075,10 +1076,13 @@ static void fax_set_tx_type(void *user_data, int type, int bit_rate, int short_t
                         s->v34_hold_hdlc = true;
                     /*endif*/
                 }
-                else if (!s->v34_source)
+                else if (!s->v34_source  &&  s->v34_cc_up)
                 {
                     /* If the recipient is quiet, waiting for a primary channel which has
-                       not come, this retrains the control channel so the frame can go */
+                       not come, this retrains the control channel so the frame can go.
+                       Before the control channel has first come up (after a CI, T.30
+                       may repeat DIS while phase 2 and 3 are still running) the frame
+                       simply waits for it. */
                     v34_half_duplex_change_mode(&s->modems.fast_modems.v34, V34_HALF_DUPLEX_CONTROL_CHANNEL);
                 }
                 /*endif*/

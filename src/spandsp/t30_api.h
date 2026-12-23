@@ -464,6 +464,12 @@ SPAN_DECLARE(void) t30_set_iaf_mode(t30_state_t *s, int iaf);
     \param v34_mode True for V.34 half-duplex operation. */
 SPAN_DECLARE(void) t30_set_v34_mode(t30_state_t *s, bool v34_mode);
 
+/*! An answering terminal has received CI while waiting for a response to its DIS
+    (T.30 6.1.4). V.8 is starting again, so return to phase A.
+    \brief Return to phase A for V.8 after a CI.
+    \param s The T.30 context. */
+SPAN_DECLARE(void) t30_v8_answer_again(t30_state_t *s);
+
 /*! Say whether DIS offers V.8 (bit 6) when V.34 half-duplex is among the supported modems.
     A T.38 terminal turns this off when the agreed T.38 version cannot carry V.8.
     \brief Say whether DIS offers V.8.
