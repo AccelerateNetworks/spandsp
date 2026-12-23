@@ -1069,8 +1069,6 @@ typedef struct
                (1 = calling, 2 = answering, 3 = both), and whether that has been done */
     int test_bad_info0;
     bool test_info0_corrupted;
-    int test_miss_info0;
-    bool test_info0_missed;
     /*! \brief Half-duplex phase 2: consecutive info bits received with the signal present,
                used to spot the recipient restarting its tone and phase reversal */
     int hdx_signal_bits;

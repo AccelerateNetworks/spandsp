@@ -1662,15 +1662,15 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
             /*endif*/
             if (s->crc == 0
                 &&
-                (s->test_miss_info0 & ((s->calling_party)  ?  1  :  2))
+                (s->test_bad_info0 & ((s->calling_party)  ?  4  :  8))
                 &&
-                !s->test_info0_missed
+                !(s->test_bad_info0 & 16)
                 &&
                 (s->stage == V34_RX_STAGE_INFO0  ||  s->stage == V34_RX_STAGE_TONE_A  ||  s->stage == V34_RX_STAGE_TONE_B))
             {
                 /* As if the frame had never been seen: no event at all */
                 span_log(s->logging, SPAN_LOG_FLOW, "Rx - test: losing this INFO0 altogether\n");
-                s->test_info0_missed = true;
+                s->test_bad_info0 |= 16;
                 s->bit_count = 0;
                 return;
             }
@@ -5341,28 +5341,28 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.test_bad_info0 = 0;
     s->rx.test_info0_corrupted = false;
     /* V34_TEST_MISS_INFO0=caller|answerer|both: that modem loses the first good INFO0 it
-       receives altogether, as if its sync was never found (half duplex 12.2.1.3.1 etc.) */
-    s->rx.test_miss_info0 = 0;
-    s->rx.test_info0_missed = false;
+       receives altogether, as if its sync was never found (half duplex 12.2.1.3.1 etc.).
+       Kept in test_bad_info0 (4 = calling, 8 = answering, 16 = done) so the state
+       structures keep their layout for modules built against the older headers. */
     if (getenv("V34_TEST_MISS_INFO0"))
     {
         if (strcmp(getenv("V34_TEST_MISS_INFO0"), "caller") == 0)
-            s->rx.test_miss_info0 = 1;
+            s->rx.test_bad_info0 |= 4;
         else if (strcmp(getenv("V34_TEST_MISS_INFO0"), "answerer") == 0)
-            s->rx.test_miss_info0 = 2;
+            s->rx.test_bad_info0 |= 8;
         else
-            s->rx.test_miss_info0 = 3;
+            s->rx.test_bad_info0 |= 12;
         /*endif*/
     }
     /*endif*/
     if (getenv("V34_TEST_BAD_INFO0"))
     {
         if (strcmp(getenv("V34_TEST_BAD_INFO0"), "caller") == 0)
-            s->rx.test_bad_info0 = 1;
+            s->rx.test_bad_info0 |= 1;
         else if (strcmp(getenv("V34_TEST_BAD_INFO0"), "answerer") == 0)
-            s->rx.test_bad_info0 = 2;
+            s->rx.test_bad_info0 |= 2;
         else
-            s->rx.test_bad_info0 = 3;
+            s->rx.test_bad_info0 |= 3;
         /*endif*/
     }
     /*endif*/
