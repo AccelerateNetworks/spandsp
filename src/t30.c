@@ -4498,6 +4498,19 @@ static void process_state_f_post_rcp_mcf(t30_state_t *s, const uint8_t *msg, int
         repeat_last_command(s);
         break;
     case T30_PPS:
+        /* Only the PPS we have just answered: the same post page message, for the last
+           page (the page count may or may not have moved on yet) */
+        if (len < 7
+            ||
+            (msg[3] & 0xFE) != s->last_pps_fcf2
+            ||
+            (msg[4] != (s->rx_page_number & 0xFF)  &&  msg[4] != ((s->rx_page_number - 1) & 0xFF)))
+        {
+            unexpected_final_frame(s, msg, len);
+            break;
+        }
+        /*endif*/
+        /* Fall through */
     case T30_EOP:
     case T30_PRI_EOP:
         /* Our MCF for the last page did not reach the sender, so it asked again. The page
