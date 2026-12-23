@@ -76,6 +76,7 @@ int rx_bits = 0;
 int rx_bad_bits = 0;
 
 char *decode_test_file = NULL;
+int replay_start = 0;
 int use_gui = false;
 
 static const int valid_bit_rates[] =
@@ -979,6 +980,21 @@ int main(int argc, char *argv[])
         v34_set_get_aux_bit(&v34_caller, v34_get_aux_bit, &v34_caller);
         v34_set_put_aux_bit(&v34_caller, v34_put_aux_bit, &v34_caller);
         span_log_set_level(&v34_caller.logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+        if (!duplex)
+        {
+            /* Replay of a half-duplex fax call: -d makes us the calling source modem (we
+               send the fax), -D the answering recipient. */
+            v34_half_duplex_change_mode(&v34_caller, (calling_party)  ?  V34_HALF_DUPLEX_SOURCE  :  V34_HALF_DUPLEX_RECIPIENT);
+        }
+        /*endif*/
+        replay_start = 0;
+        if (getenv("V34_REPLAY_START"))
+        {
+            /* Seconds into the recording where V.8 ended and V.34 started in the real call.
+               Audio before that is skipped, and our output there is silence. */
+            replay_start = (int) (atof(getenv("V34_REPLAY_START"))*SAMPLE_RATE);
+        }
+        /*endif*/
         force_at = -1;
         if (getenv("V34_FORCE_PRI"))
         {
@@ -1039,6 +1055,16 @@ int main(int argc, char *argv[])
             total_samples += samples;
             if (samples <= 0)
                 break;
+            /*endif*/
+            if (total_samples <= replay_start)
+            {
+                memset(caller_amp, 0, sizeof(caller_amp));
+                if (outhandle)
+                    sf_writef_short(outhandle, caller_amp, samples);
+                /*endif*/
+                span_log_bump_samples(&v34_caller.logging, samples);
+                continue;
+            }
             /*endif*/
             v34_rx(&v34_caller, caller_amp, samples);
             v34_tx(&v34_caller, caller_amp, samples);
