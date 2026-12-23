@@ -1925,7 +1925,14 @@ static complex_sig_t get_hdx_info0_repeat_baud(v34_state_t *s)
                      s->tx.hdx_info0_repeats,
                      (s->rx.info0_acknowledgement)  ?  "acknowledged ours"  :  "sent its tone");
             s->rx.stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
-            s->rx.received_event = V34_EVENT_INFO0_OK;
+            /* As the source, the recipient's tone reversal (V.34/12.2.1.1.2, 12.2.2.2.2) may
+               already have come during the last INFO0: it reverses 50ms into the tone it
+               took as our acknowledgement. Keep it, or we would miss it, take the start of
+               its INFOh for the reversal instead, and L1/L2 would come too late for the
+               recipient, which then finds no S (seen on PSTN loop calls with 150ms each way). */
+            if (!hdx_is_source(s)  ||  s->rx.received_event != V34_EVENT_REVERSAL_1)
+                s->rx.received_event = V34_EVENT_INFO0_OK;
+            /*endif*/
             s->rx.hdx_far_tone_seen = false;
             s->rx.hdx_info0_repeat_req = false;
             s->rx.persistence1 = 0;
