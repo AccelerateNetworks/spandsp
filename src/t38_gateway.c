@@ -1235,6 +1235,20 @@ static void v34_gw_timers(t38_gateway_state_t *s, int len)
 }
 /*- End of function --------------------------------------------------------*/
 
+/* The tone detector only names ANSam/ after three phase reversal cycles. The
+   answerer's CM wait starts with its ANSam, and the CM has to come back
+   through both sides of the gateway, so we cannot wait that long. 2100Hz
+   with the 15Hz AM, lasting through one phase reversal, can only be ANSam or
+   ANSam/, and T.38 has one indicator for both. */
+static bool v34_gw_early_ansam(const modem_connect_tones_rx_state_t *t)
+{
+    if (!t->tone_on  ||  t->good_cycles < 2)
+        return false;
+    /*endif*/
+    return (t->am_level*15/256 > t->channel_level  ||  t->am_env_level*15.0f/256.0f > t->nb_level);
+}
+/*- End of function --------------------------------------------------------*/
+
 /* Returns true if the V.34 relay took the audio */
 static bool v34_gw_rx(t38_gateway_state_t *s, int16_t amp[], int len)
 {
@@ -1247,7 +1261,15 @@ static bool v34_gw_rx(t38_gateway_state_t *s, int16_t amp[], int len)
     {
     case GW_V34_WATCH:
         v8_rx(&g->v8, amp, len);
-        if (g->phase == GW_V34_WATCH  &&  !g->ansam_sent  &&  (g->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_ANSAM  ||  g->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_ANSAM_PR))
+        if (g->phase == GW_V34_WATCH
+            &&
+            !g->ansam_sent
+            &&
+            (g->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_ANSAM
+             ||
+             g->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_ANSAM_PR
+             ||
+             v34_gw_early_ansam(&g->v8.ansam_rx)))
         {
             /* ANSam from the audio side answerer. Pass it on, and wait for the T.38 side's CM. */
             span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: ANSam heard on the audio side. v8-ansam to T.38\n");
