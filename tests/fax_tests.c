@@ -199,8 +199,9 @@ static void clock_skew_init(clock_skew_t *c, double ppm)
 {
     memset(c, 0, sizeof(*c));
     c->ratio = 1.0 + ppm*1.0e-6;
-    /* Start well behind the writer, so either sign of offset has room for a long call */
-    c->in = 4000;
+    /* Start 100ms behind the writer. At 100ppm that leaves room for 20 minutes
+       of drift either way, without adding a lot of delay to the audio path. */
+    c->in = CLOCK_SKEW_TAPS + 800;
     c->pos = CLOCK_SKEW_TAPS;
 }
 
