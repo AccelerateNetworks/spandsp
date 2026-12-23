@@ -1343,6 +1343,15 @@ int main(int argc, char *argv[])
         case T38_FAX:
             /* FAX_TESTS_T38_VERSION_n sets the T.38 version at chain position n, to test fallback */
             t38_set_t38_version(chain[i].t38_core_state, chain_t38_version(i, t38_version));
+            {
+                char name[40];
+
+                /* FAX_TESTS_V34_RATE_n sets the V.34 primary channel rate of the T.38 terminal at chain position n */
+                snprintf(name, sizeof(name), "FAX_TESTS_V34_RATE_%d", i);
+                if (getenv(name))
+                    t38_terminal_set_v34_rate(chain[i].node.t38_state, atoi(getenv(name)));
+                /*endif*/
+            }
             //t30_set_iaf_mode(chain[i].t30_state, T30_IAF_MODE_NO_FILL_BITS);
             switch (t38_transport)
             {
