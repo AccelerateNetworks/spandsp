@@ -3742,6 +3742,7 @@ static void process_rx_fcd(t30_state_t *s, const uint8_t *msg, int len)
 {
     int frame_no;
 
+    s->v34_fcd_count++;
     /* Facsimile coded data */
     if (len < 4)
     {
@@ -5848,6 +5849,10 @@ static void queue_phase(t30_state_t *s, int phase)
         }
         /*endif*/
         s->next_phase = phase;
+        /* On a noisy line the receiver may never see the carrier go, so do not wait
+           for ever. The far end's T4 is 3s, so by 4s it has given up on our answer and
+           will repeat its command anyway. */
+        s->queued_phase_timer = milliseconds_to_samples(4000);
         span_log(&s->logging, SPAN_LOG_FLOW, "Queuing phase %s\n", phase_names[s->next_phase]);
     }
     else
@@ -5882,6 +5887,7 @@ static void set_phase(t30_state_t *s, int phase)
     s->rx_frame_received = false;
     s->phase = phase;
     s->next_phase = T30_PHASE_IDLE;
+    s->queued_phase_timer = 0;
     switch (phase)
     {
     case T30_PHASE_A_CED:
@@ -6297,6 +6303,24 @@ static void timer_t2_expired(t30_state_t *s)
         return;
     case T30_STATE_F_DOC_ECM:
     case T30_STATE_F_DOC_NON_ECM:
+        if (s->v34_fcd_count != s->v34_fcd_count_at_t2)
+        {
+            s->v34_fcd_count_at_t2 = s->v34_fcd_count;
+            s->v34_t2_restarts = 0;
+        }
+        /*endif*/
+        /* With V.34 (T.30 Annex F) there is no going back to phase B here. Whether or
+           not the primary channel was received, the source follows it with a command on
+           the control channel, and the modem goes back there by itself to hear it. A
+           256 frame ECM block at 4800bps takes nearly 2 minutes, so allow that long
+           without a new frame, but not for ever. */
+        if (s->v34_mode  &&  ++s->v34_t2_restarts <= 20)
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "V.34: still waiting for the page or the command after it (%d)\n", s->v34_t2_restarts);
+            timer_t2_start(s);
+            return;
+        }
+        /*endif*/
         /* While waiting for FAX page */
         t30_set_status(s, T30_ERR_RX_T2EXPFAX);
         break;
@@ -6954,7 +6978,9 @@ static void t30_hdlc_rx_status(void *user_data, int status)
         /*endif*/
         /* 5.4.3.1 Timer T2 is reset if flag is received. Timer T2_FLAGGED must be started. */
         /* Unstated, but implied, is that timer T4 and T4_FLAGGED are handled the same way. */
-        if (s->timer_t2_t4 > 0)
+        /* In V.34 mode the control channel idles with flags (T.30 Annex F), so they do not
+           show that a response is on its way. */
+        if (s->timer_t2_t4 > 0  &&  !s->v34_mode)
         {
             switch(s->timer_t2_t4_is)
             {
@@ -7388,6 +7414,17 @@ SPAN_DECLARE(void) t30_timer_update(t30_state_t *s, int samples)
 {
     int previous;
 
+    if (s->next_phase != T30_PHASE_IDLE  &&  s->queued_phase_timer > 0)
+    {
+        if ((s->queued_phase_timer -= samples) <= 0)
+        {
+            s->queued_phase_timer = 0;
+            span_log(&s->logging, SPAN_LOG_FLOW, "The far end's carrier did not drop. Going to phase %s anyway\n", phase_names[s->next_phase]);
+            set_phase(s, s->next_phase);
+        }
+        /*endif*/
+    }
+    /*endif*/
     if (s->timer_t0_t1 > 0)
     {
         if ((s->timer_t0_t1 -= samples) <= 0)
