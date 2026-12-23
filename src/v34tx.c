@@ -2125,6 +2125,16 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
         /*endif*/
         return zero;
     case V34_TX_STAGE_HDX_SECOND_TONE:
+        /* The source still sends INFO0 without acknowledging ours (V.34/12.2.1.3.1,
+           12.2.2.3.1), so it never got our INFO0, and what we took for its reversal and
+           L1/L2 was the start of its repeated INFO0. It will not send its tone, so INFOh
+           would go nowhere: send our INFO0 again (12.2.1.4.1, 12.2.2.4.1). */
+        if (s->rx.hdx_info0_repeat_req)
+        {
+            hdx_info0_repeat_init(s, "the source is still sending INFO0, so it did not get ours");
+            return get_hdx_info0_repeat_baud(s);
+        }
+        /*endif*/
         /* V.34/12.2.1.2.6 and 12.2.2.1.6: when the source's tone is detected, continue for
            25ms, then send INFOh */
         if (s->rx.received_event == V34_EVENT_TONE_SEEN
