@@ -4519,6 +4519,10 @@ static void process_state_f_post_rcp_mcf(t30_state_t *s, const uint8_t *msg, int
            is already stored, so give the same answer again, rather than ending the call
            with both ends thinking it failed. The sender's retry limit bounds this. */
         span_log(&s->logging, SPAN_LOG_FLOW, "%s again after our MCF. Sending MCF again\n", t30_frametype(msg[2]));
+        /* We are receiving, so turn round first, as every other response does. Without
+           this the MCF was queued but never sent: the modem stays in receive, and T4
+           was stopped when the frame arrived, so nothing ever happened again. */
+        queue_phase(s, T30_PHASE_D_TX);
         set_state(s, T30_STATE_F_POST_RCP_MCF);
         send_simple_frame(s, T30_MCF);
         break;
