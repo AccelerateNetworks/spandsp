@@ -346,6 +346,8 @@ enum
     carrier to pass, before continuing. This timer is specified as 200ms, but no tolerance is specified.
     It is unnamed in T.30. Here we term it T4_DROPPED */
 #define DEFAULT_TIMER_T4_DROPPED        200
+/*! Time to wait for a good response, after a corrupt one, on the V.34 control channel */
+#define DEFAULT_TIMER_T4_V34_BAD        1000
 
 /*! Timer T4C is a fake timer state for internal use */
 
@@ -5752,6 +5754,22 @@ static void process_rx_control_msg(t30_state_t *s, const uint8_t *msg, int len)
            occur at the end of message sequences. They should, therefore have
            the final frame flag set. */
         span_log(&s->logging, SPAN_LOG_FLOW, "Rx final frame in state %s\n", state_names[s->state]);
+        switch (s->state)
+        {
+        case T30_STATE_II_Q:
+        case T30_STATE_IV_PPS_NULL:
+        case T30_STATE_IV_PPS_Q:
+        case T30_STATE_IV_EOR:
+            /* A response to a post page command. Count whether the command needed repeating. */
+            s->pp_responses++;
+            if (s->retries == 0)
+                s->pp_first_try++;
+            else
+                span_log(&s->logging, SPAN_LOG_FLOW, "Post page response after %d repeats of the command\n", s->retries);
+            /*endif*/
+            break;
+        }
+        /*endswitch*/
 
         switch (s->state)
         {
@@ -6004,6 +6022,9 @@ static void set_phase(t30_state_t *s, int phase)
         /*endif*/
         break;
     case T30_PHASE_E:
+        if (s->pp_responses)
+            span_log(&s->logging, SPAN_LOG_FLOW, "Post page responses: %d, %d to the first try of the command\n", s->pp_responses, s->pp_first_try);
+        /*endif*/
         /* Send a little silence before ending things, to ensure the buffers are flushed all they way
            through to the far end, and the far end has been able to see the last message we sent. */
         s->tcf_test_bits = 0;
@@ -7044,6 +7065,26 @@ SPAN_DECLARE(void) t30_hdlc_accept(void *user_data, const uint8_t *msg, int len,
     /*endif*/
 
     s = (t30_state_t *) user_data;
+#if defined(V34_TEST_HOOKS)
+    /* T30_TEST_BAD_PP_RESPONSES=n: treat the first n good responses to post page commands
+       as corrupt, as if the line had hit them */
+    if (ok  &&  getenv("T30_TEST_BAD_PP_RESPONSES")  &&  s->test_bad_pp_responses < atoi(getenv("T30_TEST_BAD_PP_RESPONSES")))
+    {
+        switch (s->state)
+        {
+        case T30_STATE_II_Q:
+        case T30_STATE_IV_PPS_NULL:
+        case T30_STATE_IV_PPS_Q:
+        case T30_STATE_IV_EOR:
+            s->test_bad_pp_responses++;
+            span_log(&s->logging, SPAN_LOG_FLOW, "Test: corrupting this post page response\n");
+            ok = false;
+            break;
+        }
+        /*endswitch*/
+    }
+    /*endif*/
+#endif
     /* The spec. says a command or response is not valid if:
         - any of the frames, optional or mandatory, have an FCS error.
         - any single frame exceeds 3s +- 15% (i.e. no frame should exceed 2.55s)
@@ -7076,6 +7117,21 @@ SPAN_DECLARE(void) t30_hdlc_accept(void *user_data, const uint8_t *msg, int len,
                 span_log(&s->logging, SPAN_LOG_FLOW, "Bad CRC and timer is %d\n", s->timer_t2_t4_is);
                 if (s->timer_t2_t4_is == TIMER_IS_T2_FLAGGED)
                     timer_t2_t4_stop(s);
+                /*endif*/
+                if (s->v34_mode
+                    &&
+                    s->timer_t2_t4_is == TIMER_IS_T4
+                    &&
+                    s->timer_t2_t4 > milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD))
+                {
+                    /* The V.34 control channel never drops its carrier between frames, so
+                       there is no "carrier down" to start T4-dropped, and a corrupt response
+                       would cost the whole of T4. Repeat the command soon, unless a good
+                       response follows. The control channel is full duplex, and the far end
+                       answers a repeated command again. */
+                    span_log(&s->logging, SPAN_LOG_FLOW, "V.34: corrupt response, repeating the command in %dms unless a good one follows\n", DEFAULT_TIMER_T4_V34_BAD);
+                    s->timer_t2_t4 = milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD);
+                }
                 /*endif*/
             }
             /*endif*/
@@ -7667,6 +7723,9 @@ SPAN_DECLARE(int) t30_restart(t30_state_t *s, bool calling_party)
     s->rtn_events = 0;
     s->rtp_events = 0;
     s->local_interrupt_pending = false;
+    s->pp_responses = 0;
+    s->pp_first_try = 0;
+    s->test_bad_pp_responses = 0;
     s->far_end_detected = false;
     s->end_of_procedure_detected = false;
     s->timer_t0_t1 = milliseconds_to_samples(DEFAULT_TIMER_T0);

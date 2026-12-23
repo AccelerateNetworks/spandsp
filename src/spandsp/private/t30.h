@@ -281,6 +281,12 @@ struct t30_state_s
     t4_image_width_t image_width;
     /*! \brief Current number of retries of the action in progress. */
     int retries;
+    /*! \brief Responses received to post page commands (MPS, EOP, PPS, EOR, ...) */
+    int pp_responses;
+    /*! \brief Of those, the ones which came to the first try of the command */
+    int pp_first_try;
+    /*! \brief Test hook: post page responses treated as corrupt so far */
+    int test_bad_pp_responses;
     /*! \brief True if error correcting mode is used. */
     bool error_correcting_mode;
     /*! \brief The number of HDLC frame retries, if error correcting mode is used. */
