@@ -213,6 +213,7 @@ static clock_skew_t clock_skew[7];
        noise      comfort noise slots carry about -65dBm0 noise through fax_rx(), as a gateway
                   upstream would. By default they are fax_rx_fillin() calls, as mod_spandsp
                   makes for FreeSWITCH's comfort noise frames: no samples at all.
+                  (A gateway node fed by such a FAX gets zeros for those slots.)
        seed=N     random seed
        at=N       only the FAX at chain position N (default: every FAX) */
 #define SLOT_LEN                160

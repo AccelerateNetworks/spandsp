@@ -833,6 +833,17 @@ SPAN_DECLARE(int) fax_rx_fillin(fax_state_t *s, int len)
     }
     /*endif*/
 #endif
+#if defined(SPANDSP_SUPPORT_V34)
+    /* The V.34 receiver is not the rx handler, so the handler left there is stale. A fill-in
+       gives V.34 nothing: for a late packet, whose samples all come later, that is right,
+       and on the control channel a lost 20ms is a whole number of symbols. */
+    if (s->v34_phase == FAX_V34_ACTIVE)
+    {
+        t30_timer_update(&s->t30, len);
+        return 0;
+    }
+    /*endif*/
+#endif
     /* Call the fillin function of the current modem (if there is one). */
     if (s->modems.rx_fillin_handler)
         s->modems.rx_fillin_handler(s->modems.rx_fillin_user_data, len);
