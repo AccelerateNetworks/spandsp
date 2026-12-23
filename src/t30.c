@@ -3143,6 +3143,35 @@ static bool v34_awaiting_response(t30_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+static bool v34_late_response(t30_state_t *s, const uint8_t *msg)
+{
+    /* The V.34 control channel receiver is always on, unlike V.21's, so a response that
+       crossed with our repeat of the command (ours or the far end's T4 ran out just as the
+       other went) really does arrive, after the first copy has already moved us on. It
+       answers a command that has been answered, so let it go, rather than calling it a
+       protocol error and dropping a call that is going well. */
+    if (!s->v34_mode)
+        return false;
+    /*endif*/
+    switch (msg[2] & 0xFE)
+    {
+    case T30_MCF:
+    case T30_PPR:
+    case T30_RNR:
+    case T30_CFR:
+    case T30_RTP:
+    case T30_RTN:
+    case T30_PIP:
+    case T30_PIN:
+    case T30_ERR:
+        span_log(&s->logging, SPAN_LOG_FLOW, "V.34: %s again in state %s, a late copy of an answered response. Ignored\n", t30_frametype(msg[2]), state_names[s->state]);
+        return true;
+    }
+    /*endswitch*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
 static void unexpected_final_frame(t30_state_t *s, const uint8_t *msg, int len)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Unexpected %s frame in state %s\n", t30_frametype(msg[2]), state_names[s->state]);
@@ -3992,6 +4021,9 @@ static void process_state_b(t30_state_t *s, const uint8_t *msg, int len)
         process_rx_fnv(s, msg, len);
         break;
     default:
+        if (v34_late_response(s, msg))
+            break;
+        /*endif*/
         /* We don't know what to do with this. */
         unexpected_final_frame(s, msg, len);
         break;
@@ -4017,6 +4049,9 @@ static void process_state_c(t30_state_t *s, const uint8_t *msg, int len)
         process_rx_fnv(s, msg, len);
         break;
     default:
+        if (v34_late_response(s, msg))
+            break;
+        /*endif*/
         /* We don't know what to do with this. */
         unexpected_final_frame(s, msg, len);
         break;
@@ -4543,6 +4578,13 @@ static void process_state_f_post_rcp_mcf(t30_state_t *s, const uint8_t *msg, int
         /* Our MCF for the last page did not reach the sender, so it asked again. The page
            is already stored, so give the same answer again, rather than ending the call
            with both ends thinking it failed. The sender's retry limit bounds this. */
+        if (s->phase == T30_PHASE_D_TX)
+        {
+            /* Our own T4 has just sent MCF again, and it is still going out */
+            span_log(&s->logging, SPAN_LOG_FLOW, "%s again after our MCF, which is being sent again already\n", t30_frametype(msg[2]));
+            break;
+        }
+        /*endif*/
         span_log(&s->logging, SPAN_LOG_FLOW, "%s again after our MCF. Sending MCF again\n", t30_frametype(msg[2]));
         /* We are receiving, so turn round first, as every other response does. Without
            this the MCF was queued but never sent: the modem stays in receive, and T4
@@ -5058,6 +5100,9 @@ static void process_state_iv(t30_state_t *s, const uint8_t *msg, int len)
         process_rx_fnv(s, msg, len);
         break;
     default:
+        if (v34_late_response(s, msg))
+            break;
+        /*endif*/
         /* We don't know what to do with this. */
         unexpected_final_frame(s, msg, len);
         break;
