@@ -46,6 +46,10 @@ struct fax_state_s
     int v34_phase;
     /*! \brief True once V.8 has finished sending */
     bool v8_tx_done;
+    /*! \brief Samples the calling side has waited in V.8 for the answer tone */
+    int v8_wait_samples;
+    /*! \brief True while the calling side listens for V.21 during V.8 */
+    bool v8_v21_listen;
     /*! \brief True if we are the V.34 half-duplex source, which sends the image */
     bool v34_source;
     /*! \brief True once the control channel has first come up */
