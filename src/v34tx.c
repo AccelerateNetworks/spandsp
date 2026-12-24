@@ -1756,6 +1756,11 @@ static complex_sig_t get_initial_fdx_a_not_a_baud(v34_state_t *s)
         break;
     case V34_TX_STAGE_FIRST_NOT_A_REVERSAL_SEEN:
         /* Continue sending phase reversed pure tone for 40+-1ms */
+        /* TODO: counted from when our receiver reports the reversal, which is 2 bauds
+           (3.3ms) after it, since c029fa0 waits for steady tone, and without the filter
+           delays, so this is outside 40+-1ms, and the far end's round trip estimate is
+           that much long. Taking 2 off made one marginal phase 3 case fail
+           (v34_tests -m 5, 147ms each way, 3200 baud); fix with proper line timing. */
         if (++s->tx.tone_duration == 24)
         {
             /* 40ms has passed - send another reversal back */
@@ -1814,6 +1819,11 @@ static complex_sig_t get_initial_fdx_b_not_b_baud(v34_state_t *s)
         break;
     case V34_TX_STAGE_FIRST_NOT_B_WAIT:
         /* Continue sending pure tone for 40+-1ms (V.34/11.2.1.1.3) */
+        /* TODO: counted from when our receiver reports the reversal, which is 2 bauds
+           (3.3ms) after it, since c029fa0 waits for steady tone, and without the filter
+           delays, so this is outside 40+-1ms, and the far end's round trip estimate is
+           that much long. Taking 2 off made one marginal phase 3 case fail
+           (v34_tests -m 5, 147ms each way, 3200 baud); fix with proper line timing. */
         if (++s->tx.tone_duration == 24)
         {
             /* 40ms has passed - send a phase reversal back */
