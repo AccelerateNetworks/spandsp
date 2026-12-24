@@ -1763,6 +1763,26 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                 case V34_RX_STAGE_TONE_B:
                 case V34_RX_STAGE_INFO0:
                     process_rx_info0(s, s->info_buf);
+                    if (!s->duplex
+                        &&
+                        s->half_duplex_source == V34_HALF_DUPLEX_SOURCE
+                        &&
+                        s->received_event == V34_EVENT_REVERSAL_1
+                        &&
+                        s->info0_acknowledgement)
+                    {
+                        /* We have the recipient's tone reversal and have answered it with
+                           L1/L2 (V.34/12.2.1.1.2, 12.2.2.2.2). An INFO0 that acknowledges ours
+                           after that is a late repeat, sent before the recipient saw our
+                           reversal. Taking it would wipe the reversal and leave the receiver
+                           set for INFO0, so the recipient's INFOh would then fail its CRC and
+                           no S would follow (seen in simulation with 500ms to 750ms each way).
+                           An INFO0 that does not acknowledge ours still goes on below, so a
+                           recipient that never got ours can still ask for it again. */
+                        span_log(s->logging, SPAN_LOG_FLOW, "Rx - INFO0 after the recipient's tone reversal, a late repeat, ignored\n");
+                        break;
+                    }
+                    /*endif*/
                     s->stage = (s->calling_party)  ?   V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
                     s->received_event = V34_EVENT_INFO0_OK;
                     s->hdx_info0_seen = true;

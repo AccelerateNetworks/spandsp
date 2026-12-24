@@ -1934,23 +1934,47 @@ static complex_sig_t get_hdx_info0_repeat_baud(v34_state_t *s)
                      "Tx - INFO0 exchanged after %d repeats (far end %s), tone follows\n",
                      s->tx.hdx_info0_repeats,
                      (s->rx.info0_acknowledgement)  ?  "acknowledged ours"  :  "sent its tone");
-            s->rx.stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
-            /* As the source, the recipient's tone reversal (V.34/12.2.1.1.2, 12.2.2.2.2) may
-               already have come during the last INFO0: it reverses 50ms into the tone it
-               took as our acknowledgement. Keep it, or we would miss it, take the start of
-               its INFOh for the reversal instead, and L1/L2 would come too late for the
-               recipient, which then finds no S (seen on PSTN loop calls with 150ms each way). */
-            if (!hdx_is_source(s)  ||  s->rx.received_event != V34_EVENT_REVERSAL_1)
-                s->rx.received_event = V34_EVENT_INFO0_OK;
+            /* The far end's tone reversal may already have come during our last INFO0.
+               As the source, the recipient's reversal (V.34/12.2.1.1.2, 12.2.2.2.2) comes
+               50ms into the tone it took as our acknowledgement. Keep it, or we would miss
+               it, take the start of its INFOh for the reversal instead, and L1/L2 would
+               come too late for the recipient, which then finds no S (seen on PSTN loop
+               calls with 150ms each way). As the recipient, the source's reversal
+               (V.34/12.2.1.2.4, 12.2.2.1.4) has already moved the receiver on to L1/L2:
+               leave it there, and go to waiting for L2 below. Putting it back to tone
+               loses L1/L2, and the start of L1 is then taken for a second reversal (seen
+               on PSTN loop calls with 400ms to 700ms each way). */
+            if (hdx_is_source(s)
+                ||
+                (s->rx.received_event != V34_EVENT_REVERSAL_1  &&  s->rx.received_event != V34_EVENT_L2_SEEN))
+            {
+                s->rx.stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
+                if (s->rx.received_event != V34_EVENT_REVERSAL_1)
+                    s->rx.received_event = V34_EVENT_INFO0_OK;
+                /*endif*/
+                s->rx.persistence1 = 0;
+                s->rx.persistence2 = 0;
+            }
             /*endif*/
             s->rx.hdx_far_tone_seen = false;
             s->rx.hdx_info0_repeat_req = false;
-            s->rx.persistence1 = 0;
-            s->rx.persistence2 = 0;
             last = s->tx.lastbit;
             initial_ab_not_ab_baud_init(s);
             /* Keep the phase of the carrier, so the start of the tone is not a reversal */
             s->tx.lastbit = last;
+            if (!hdx_is_source(s)
+                &&
+                (s->rx.received_event == V34_EVENT_REVERSAL_1  ||  s->rx.received_event == V34_EVENT_L2_SEEN))
+            {
+                /* As the recipient, the source has already reversed its tone and is sending
+                   L1/L2, so it has acted on our tone. Do not send tone over its L1/L2, but go
+                   quiet and wait for L2 to end, as after our own reversal
+                   (V.34/12.2.1.2.5, 12.2.2.1.5). */
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - the source's tone reversal came during our last INFO0, so wait for L2\n");
+                s->tx.stage = V34_TX_STAGE_HDX_WAIT_L2;
+                s->tx.tone_duration = 0;
+            }
+            /*endif*/
         }
         else
         {
@@ -2044,9 +2068,22 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
         }
         else
         {
-            /* V.34/12.2.1.2.3 and 12.2.2.1.3: when INFO0 has been received and our tone
-               has been sent for at least 50ms, reverse its phase */
-            if (s->rx.hdx_info0_seen  &&  s->rx.hdx_far_tone_seen  &&  s->tx.tone_duration >= 30)
+            /* After an INFO0 repeat, the source may already have reversed its tone and be
+               sending L1/L2: it took an earlier reversal of ours, before we went round the
+               repeat (V.34/12.2.1.4.1, 12.2.2.4.1). Reversing again now would put tone over
+               its L1/L2, and our reversal would look like a probing restart to it. Go quiet
+               and wait for L2, as after our own reversal (V.34/12.2.1.2.5, 12.2.2.1.5).
+               Otherwise, V.34/12.2.1.2.3 and 12.2.2.1.3: when INFO0 has been received and
+               our tone has been sent for at least 50ms, reverse its phase. */
+            if (s->tx.hdx_info0_repeats > 0
+                &&
+                (s->rx.received_event == V34_EVENT_REVERSAL_1  ||  s->rx.received_event == V34_EVENT_L2_SEEN))
+            {
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - the source's tone reversal came before ours, so wait for L2\n");
+                s->tx.tone_duration = 0;
+                s->tx.stage = V34_TX_STAGE_HDX_WAIT_L2;
+            }
+            else if (s->rx.hdx_info0_seen  &&  s->rx.hdx_far_tone_seen  &&  s->tx.tone_duration >= 30)
             {
                 s->tx.lastbit.re = -s->tx.lastbit.re;
                 s->tx.tone_duration = 0;
