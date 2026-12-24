@@ -1324,6 +1324,12 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party)
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(int) fax_get_v34_phase(fax_state_t *s)
+{
+    return s->v34_phase;
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(size_t) fax_state_size(void)
 {
     return sizeof(fax_state_t);

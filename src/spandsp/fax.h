@@ -128,6 +128,13 @@ SPAN_DECLARE(logging_state_t *) fax_get_logging_state(fax_state_t *s);
     \return 0 for OK, else -1. */
 SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party);
 
+/*! Get where the FAX context is with V.34 (0 while it has not started V.8 or V.34;
+    the values are internal and may change). Use this rather than reading the
+    structure, whose layout changes between builds.
+    \param s The FAX context.
+    \return The V.34 phase. */
+SPAN_DECLARE(int) fax_get_v34_phase(fax_state_t *s);
+
 /*! Get the size of the fax_state_t as this library was built. A program that allocates
     the structure itself (with SPANDSP_EXPOSE_INTERNAL_STRUCTURES, e.g. FreeSWITCH's
     mod_spandsp) must check this against its own sizeof() before using the library: a

@@ -2055,9 +2055,9 @@ static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
         /*endif*/
         /* V.34/12.2.1.1.3 and 12.2.2.2.3: wait 40+-10ms, then reverse. The reversal
            reaches the line half the pulse shaping filter (4 symbols) after it is sent. */
-        /* Our receiver now waits 3 steady bits after the recipient's reversal before
-           reporting it, so 3 bauds less here */
-        if (++s->tx.tone_duration >= 24 - 3 - V34_INFO_TX_FILTER_STEPS/2)
+        /* Our receiver now waits 2 steady bits after the recipient's reversal before
+           reporting it, so 2 bauds less here */
+        if (++s->tx.tone_duration >= 24 - 2 - V34_INFO_TX_FILTER_STEPS/2)
         {
 #if defined(V34_TEST_HOOKS)
             /* V34_TEST_SKIP_FIRST_REVERSAL: leave out our first reversal, so the recipient

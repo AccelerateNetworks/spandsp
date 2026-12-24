@@ -1330,6 +1330,30 @@ static void hdx_put_tone_bit(v34_rx_state_t *s, int bit)
 {
     /* Half-duplex phase 2 (V.34/12.2), after INFO0 has been received. A steady tone
        gives zero bits, and a phase reversal gives a one. */
+    /* A phase reversal is a single one, after more than 20 steady bits, and followed by
+       steady tone again (the far end sends 10ms of tone after it, V.34/12.2.1.1.3,
+       12.2.1.2.3). Wait for 2 steady bits after the one before acting on it. The start of
+       an info frame (fill 1111, V.34/10.1.2.3) gives two or more ones in a row, so it is
+       no longer taken for a reversal: before, the source took the start of the
+       recipient's INFOh, and either side the start of a repeated INFO0, for the far end's
+       tone reversal. This test carries its own history, so it comes before the
+       persistence1 hold-off, which could otherwise hide the one bit position where it
+       matches (e.g. just after leaving an INFO0 repeat). */
+    if (bit == 0
+        &&
+        s->signal_present
+        &&
+        s->hdx_signal_bits >= 24
+        &&
+        (s->bitstream & 0xFFFFFF) == 0x000004)
+    {
+        hdx_tone_reversal(s);
+        /* The 2 steady bits after the reversal have been used */
+        s->persistence1 = 2;
+        s->persistence2 = 0;
+        return;
+    }
+    /*endif*/
     if (++s->persistence1 < 10)
         return;
     /*endif*/
@@ -1337,21 +1361,6 @@ static void hdx_put_tone_bit(v34_rx_state_t *s, int bit)
     {
         if (!s->signal_present)
         {
-            s->persistence2 = 0;
-            return;
-        }
-        /*endif*/
-        /* A phase reversal is a single one, after more than 20 steady bits, and followed
-           by steady tone again. Wait for 3 steady bits (5ms) after the one before acting
-           on it. The start of an info frame (fill 1111, V.34/10.1.2.3) gives two or more
-           ones in a row, so it is no longer taken for a reversal: before, the source took
-           the start of the recipient's INFOh, and either side the start of a repeated
-           INFO0, for the far end's tone reversal. */
-        if (s->hdx_signal_bits >= 25  &&  (s->bitstream & 0x1FFFFFF) == 0x0000008)
-        {
-            hdx_tone_reversal(s);
-            /* The 3 steady bits after the reversal have been used */
-            s->persistence1 = 3;
             s->persistence2 = 0;
             return;
         }
