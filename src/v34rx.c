@@ -5420,6 +5420,12 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
        12.2.1.3.1, 12.2.1.4.1 in half duplex) */
     s->rx.test_bad_info0 = 0;
     s->rx.test_info0_corrupted = false;
+    /* V34_TEST_NO_JM_GATE=1: arm the missed INFO0 checks from the start of phase 2, as
+       before the far end's JM tail was ignored, so long delay paths go round the INFO0
+       repeat and its exit can be tested */
+    if (getenv("V34_TEST_NO_JM_GATE"))
+        s->rx.hdx_info0_gap_seen = true;
+    /*endif*/
     /* V34_TEST_MISS_INFO0=caller|answerer|both: that modem loses the first good INFO0 it
        receives altogether, as if its sync was never found (half duplex 12.2.1.3.1 etc.).
        Kept in test_bad_info0 (4 = calling, 8 = answering, 16 = done) so the state
