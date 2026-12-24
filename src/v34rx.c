@@ -103,9 +103,11 @@
 /* In data mode a short loss of level is ridden through rather than taken as the end of the
    data: carriers that lose a 20ms packet often fill it with silence and keep the RTP
    sequence going, and ending the data there loses the page (seen on PSTN loop calls).
-   The source's real turn-off, which follows its turn-off ones, is still taken at once. */
+   The source's real turn-off, which follows its turn-off ones, is still taken at once.
+   The same applies in TRN, where a lost packet otherwise drags the rate chosen down to
+   9600bps or so (also seen on PSTN loop calls). */
 #define V34_PRI_GAP_HANGOVER            240
-/* After a gap, the samples for which equalizer adaptation and the data measurements
+/* After a gap, the samples for which equalizer adaptation and the TRN and data measurements
    stay off, while the gap passes through the equalizer */
 #define V34_PRI_GAP_GUARD               160
 /* After the guard, the symbols over which the data must be back to within 6dB of its level
@@ -4646,6 +4648,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
             s->pri_mse = 0.0f;
             s->pri_mse_recent = 1.0f;
             s->pri_mse_count = 0;
+            s->pri_data_power_ref = power_meter_current(&s->power);
             pri_set_stage(s, V34_PRI_RX_TRN);
         }
         /*endif*/
@@ -4657,11 +4660,15 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
         if (s->pri_count == PRI_TRN_FINE_SYMBOLS)
             s->pri_eq_delta = s->pri_eq_delta_base*PRI_EQ_FINE_FACTOR;
         /*endif*/
-        err = pri_eq_tune(s, z, &target);
-        pri_track_carrier(s, z, &target);
-        s->pri_mse += err;
-        s->pri_mse_count++;
-        s->pri_mse_recent += (err - s->pri_mse_recent)*0.02f;
+        if (s->carrier_drop_pending == 0)
+        {
+            err = pri_eq_tune(s, z, &target);
+            pri_track_carrier(s, z, &target);
+            s->pri_mse += err;
+            s->pri_mse_count++;
+            s->pri_mse_recent += (err - s->pri_mse_recent)*0.02f;
+        }
+        /*endif*/
         nb = (s->pri_trn16)  ?  4  :  2;
         dq = (q - s->pri_last_quadrant) & 3;
         s->pri_last_quadrant = q;
@@ -4673,7 +4680,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
             for (k = 0;  k < nb;  k++)
             {
                 bit = pri_descramble(s, &s->scramble_reg, (ii >> k) & 1);
-                if (s->pri_count >= 12)
+                if (s->pri_count >= 12  &&  s->carrier_drop_pending == 0)
                 {
                     s->pri_trn_bits++;
                     s->pri_trn_errors += !bit;
@@ -4690,7 +4697,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                          s->pri_count,
                          s->pri_trn_errors,
                          s->pri_trn_bits,
-                         10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f),
+                         10.0f*log10f(s->pri_mse/(s->pri_mse_count + 1.0e-10f) + 1.0e-10f),
                          10.0f*log10f(s->pri_mse_recent + 1.0e-10f));
                 s->pri_events |= V34_PRI_EVENT_TRN_DONE;
                 {
@@ -4699,6 +4706,10 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                     /* V.34/12.3.3: TRN not satisfactorily received. More than 1 bit in 10
                        wrong is far below any data rate, so the training failed. */
                     bad = (s->pri_trn_bits > 0  &&  10*s->pri_trn_errors > s->pri_trn_bits);
+                    /* Gaps left too little of TRN to judge it by */
+                    if (s->pri_mse_count < 64)
+                        bad = true;
+                    /*endif*/
 #if defined(V34_TEST_HOOKS)
                     if (s->test_trn_rejects > 0)
                     {
@@ -4719,7 +4730,7 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
 
                     /* Pick the data rate from what TRN measured (V.34/12.4.2.3 lets the
                        recipient's MPh set the most the source may send) */
-                    n = v34_hdx_rate_from_snr(s->baud_rate, -10.0f*log10f(s->pri_mse/s->pri_mse_count + 1.0e-10f));
+                    n = v34_hdx_rate_from_snr(s->baud_rate, -10.0f*log10f(s->pri_mse/(s->pri_mse_count + 1.0e-10f) + 1.0e-10f));
                     if (s->hdx_rate_limit <= 0  ||  n < s->hdx_rate_limit)
                         s->hdx_rate_limit = n;
                     /*endif*/
@@ -4999,13 +5010,13 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
             s->pri_wait_samples = -1;
         }
         /*endif*/
-        if (s->pri_stage == V34_PRI_RX_DATA  &&  !s->duplex)
+        if ((s->pri_stage == V34_PRI_RX_DATA  ||  s->pri_stage == V34_PRI_RX_TRN)  &&  !s->duplex)
         {
             /* In half-duplex mode the source's turn-off must be seen even when line noise
                keeps the level above the carrier off threshold, so also watch for a fall of
                more than 12dB below the level during the data. The same fall spots a lost
-               packet in the data, as the carrier off threshold takes too long to reach for
-               a 20ms gap. */
+               packet in TRN or the data, as the carrier off threshold takes too long to
+               reach for a 20ms gap. */
             if (power > s->pri_data_power_ref/4)
                 s->pri_data_power_ref += (power - s->pri_data_power_ref)/1024;
             /*endif*/
@@ -5013,7 +5024,7 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
         /*endif*/
         low = (power < s->carrier_off_power
                ||
-               (s->pri_stage == V34_PRI_RX_DATA
+               ((s->pri_stage == V34_PRI_RX_DATA  ||  s->pri_stage == V34_PRI_RX_TRN)
                 &&
                 !s->duplex
                 &&
@@ -5024,19 +5035,17 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
                  /* Once in a gap, it only ends when the level is well back (6dB of
                     hysteresis), so a level hovering at the threshold cannot hold it open */
                  (s->carrier_drop_pending > 0  &&  power < s->pri_data_power_ref/4))));
-        /* Gaps are ridden through in half-duplex data, but not after the source's
+        /* Gaps are ridden through in half-duplex TRN and data, but not after the source's
            turn-off ones, which mark the real end of the data */
         gap_ok = (!s->duplex
                   &&
                   !s->pri_gap_failed
                   &&
-                  /* Not early in the data, before data_mse has settled enough to check
-                     that the data came back after the gap */
-                  s->pri_stage == V34_PRI_RX_DATA
-                  &&
-                  !s->pri_ones_squelch
-                  &&
-                  s->data_symbols >= 300);
+                  (s->pri_stage == V34_PRI_RX_TRN
+                   ||
+                   /* Not early in the data, before data_mse has settled enough to check
+                      that the data came back after the gap */
+                   (s->pri_stage == V34_PRI_RX_DATA  &&  !s->pri_ones_squelch  &&  s->data_symbols >= 300)));
         if (s->signal_present)
         {
             if (low  &&  s->carrier_drop_pending < 0)
