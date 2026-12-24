@@ -214,6 +214,13 @@ static clock_skew_t clock_skew[7];
                   upstream would. By default they are fax_rx_fillin() calls, as mod_spandsp
                   makes for FreeSWITCH's comfort noise frames: no samples at all.
                   (A gateway node fed by such a FAX gets zeros for those slots.)
+       tonedrop=ms  when this terminal starts its half duplex phase 2 tone after INFO0
+                  (FIRST_TONE), the slot that many ms later is lost, as ccdrop
+       tonefs=ms  at the same point, a slot is inserted and the 3rd real slot after it
+                  thrown away, as ccfs (a jitter buffer frame slip during the tone).
+                  Both fire once per call, on the first FIRST_TONE only. 20ms is a whole
+                  number of cycles of both tones and of 600 baud bits, so in steady tone
+                  only the gap (fill-in, or noise with "noise") is seen, not a phase step.
        seed=N     random seed
        at=N       only the FAX at chain position N (default: every FAX) */
 #define SLOT_LEN                160
@@ -225,6 +232,8 @@ typedef struct
     int at;
     int ccdrop_ms;
     int ccfs_ms;
+    int tonedrop_ms;
+    int tonefs_ms;
     int cng_pc;
     int drop_pc;
     bool noise;
@@ -244,6 +253,7 @@ typedef struct
     /* Catch-up drops still owed after that one */
     int drops_owed;
     int last_stage;
+    bool tone_hit;
     unsigned int rng;
     int inserted;
     int dropped;
@@ -279,6 +289,8 @@ static void slot_impair_parse(const char *spec)
     slot_impair_cfg.at = -1;
     slot_impair_cfg.ccdrop_ms = -1;
     slot_impair_cfg.ccfs_ms = -1;
+    slot_impair_cfg.tonedrop_ms = -1;
+    slot_impair_cfg.tonefs_ms = -1;
     slot_impair_cfg.seed = 1;
     slot_impair_cfg.enabled = true;
     snprintf(buf, sizeof(buf), "%s", spec);
@@ -292,6 +304,10 @@ static void slot_impair_parse(const char *spec)
             slot_impair_cfg.ccfs_ms = atoi(tok + 5);
         else if (strcmp(tok, "ccfs") == 0)
             slot_impair_cfg.ccfs_ms = 0;
+        else if (strncmp(tok, "tonedrop=", 9) == 0)
+            slot_impair_cfg.tonedrop_ms = atoi(tok + 9);
+        else if (strncmp(tok, "tonefs=", 7) == 0)
+            slot_impair_cfg.tonefs_ms = atoi(tok + 7);
         else if (strncmp(tok, "cng=", 4) == 0)
             slot_impair_cfg.cng_pc = atoi(tok + 4);
         else if (strncmp(tok, "drop=", 5) == 0)
@@ -363,6 +379,16 @@ static bool slot_impair_process(slot_impair_t *p, int16_t amp[], int stage, int 
             /*endif*/
             if (slot_impair_cfg.ccfs_ms >= 0)
                 p->cc_fs_in = slot_impair_cfg.ccfs_ms*8;
+            /*endif*/
+        }
+        else if (stage == V34_TX_STAGE_HDX_FIRST_TONE  &&  !p->tone_hit)
+        {
+            p->tone_hit = true;
+            if (slot_impair_cfg.tonedrop_ms >= 0)
+                p->cc_lost_in = slot_impair_cfg.tonedrop_ms*8;
+            /*endif*/
+            if (slot_impair_cfg.tonefs_ms >= 0)
+                p->cc_fs_in = slot_impair_cfg.tonefs_ms*8;
             /*endif*/
         }
         /*endif*/
