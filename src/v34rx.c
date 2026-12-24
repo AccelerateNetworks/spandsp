@@ -1559,25 +1559,17 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
     {
     case V34_RX_STAGE_TONE_A:
         /* Calling side */
-        if (++s->persistence1 < 10)
-            break;
-        /*endif*/
-        if (bit == 0)
-        {
-            if (++s->persistence2 == 20)
-            {
-                //s->received_event = V34_EVENT_TONE_SEEN;
-            }
-            /*endif*/
-            break;
-        }
-        /*endif*/
-        if (!s->signal_present)
-            s->persistence2 = 0;
-        /*endif*/
-        /* We have a reversal, but we should only recognise it if it has been
-           a little while since the last one */
-        if (s->persistence2 > 20)
+        /* A reversal is a single one after more than 20 steady bits, confirmed by 2
+           steady bits after it, so the start of an info frame (fill 1111), e.g. a
+           repeated INFO0, is not taken for one. As in half duplex, this test comes
+           before the persistence1 hold-off. */
+        if (bit == 0
+            &&
+            s->signal_present
+            &&
+            s->hdx_signal_bits >= 24
+            &&
+            (s->bitstream & 0xFFFFFF) == 0x000004)
         {
             V34_DEBUG_PRINTF("Rx bit reversal in tone A\n");
             switch (s->received_event)
@@ -1604,13 +1596,11 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                 break;
             }
             /*endswitch*/
-            s->persistence1 = 0;
+            s->persistence1 = 2;
+            s->persistence2 = 0;
+            break;
         }
         /*endif*/
-        s->persistence2 = 0;
-        break;
-    case V34_RX_STAGE_TONE_B:
-        /* Answering side */
         if (++s->persistence1 < 10)
             break;
         /*endif*/
@@ -1624,12 +1614,21 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
             break;
         }
         /*endif*/
-        if (!s->signal_present)
-            s->persistence2 = 0;
-        /*endif*/
-        /* We have a reversal, but we should only recognise it if it has been
-           a little while since the last one */
-        if (s->persistence2 > 20)
+        s->persistence2 = 0;
+        break;
+    case V34_RX_STAGE_TONE_B:
+        /* Answering side */
+        /* A reversal is a single one after more than 20 steady bits, confirmed by 2
+           steady bits after it, so the start of an info frame (fill 1111), e.g. a
+           repeated INFO0, is not taken for one. As in half duplex, this test comes
+           before the persistence1 hold-off. */
+        if (bit == 0
+            &&
+            s->signal_present
+            &&
+            s->hdx_signal_bits >= 24
+            &&
+            (s->bitstream & 0xFFFFFF) == 0x000004)
         {
             V34_DEBUG_PRINTF("Rx bit reversal in tone B\n");
             switch (s->received_event)
@@ -1655,7 +1654,22 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                 break;
             }
             /*endswitch*/
-            s->persistence1 = 0;
+            s->persistence1 = 2;
+            s->persistence2 = 0;
+            break;
+        }
+        /*endif*/
+        if (++s->persistence1 < 10)
+            break;
+        /*endif*/
+        if (bit == 0)
+        {
+            if (++s->persistence2 == 20)
+            {
+                //s->received_event = V34_EVENT_TONE_SEEN;
+            }
+            /*endif*/
+            break;
         }
         /*endif*/
         s->persistence2 = 0;
