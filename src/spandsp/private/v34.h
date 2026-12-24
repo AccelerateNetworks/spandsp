@@ -1065,6 +1065,16 @@ typedef struct
     bool hdx_info0_repeat_req;
     /*! \brief Half-duplex phase 2: steady tone, in info bits, before INFO0 has been received */
     int hdx_info0_tone_run;
+    /*! \brief Half-duplex phase 2: the signal has come up after at least 40ms of silence while
+               we wait for the far end's INFO0. Until then what we hear may be the tail of its
+               V.8 JM. */
+    bool hdx_info0_gap_seen;
+    /*! \brief Half-duplex phase 2: samples of silence since the signal went down, while we wait
+               for the far end's INFO0 */
+    int hdx_info0_quiet;
+    /*! \brief Half-duplex phase 2: info bits since phase 2 started, while waiting for the far
+               end's INFO0, so the missed INFO0 checks start anyway if no gap is ever seen */
+    int hdx_info0_wait;
     /*! \brief Test hook: which modem fails the CRC of the first INFO0 it receives
                (1 = calling, 2 = answering, 3 = both), and whether that has been done */
     int test_bad_info0;

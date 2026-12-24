@@ -1512,8 +1512,21 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
            good INFO0 means its INFO0 was missed altogether, so ask for it again. INFO0
            itself never has a long run without phase reversals. A bad CRC does the same,
            below. Allow a whole second, so the echo of our own tone, before the far end's
-           INFO0 has arrived, is not taken for it. */
-        if (s->hdx_signal_bits >= 24  &&  (s->bitstream & 0xFFFFFF) == 0x000008)
+           INFO0 has arrived, is not taken for it.
+           The far end's INFO0 only comes after 75ms of silence (V.34/12.2.1.1.1, 12.2.1.2.1,
+           12.2.2.1.1, 12.2.2.2.1). Before that, as the caller, we may still be hearing its
+           V.8 JM, which goes on for a round trip after our CJ (seen on PSTN loop calls with
+           400ms to 700ms each way, where JM alone ran the whole second, and its V.21 bits
+           looked like a reversal). So none of this applies until the signal has come up from
+           silence, or 3s have passed without that. */
+        if (++s->hdx_info0_wait > 1800)
+            s->hdx_info0_wait = 1800;
+        /*endif*/
+        if (!s->hdx_info0_gap_seen  &&  s->hdx_info0_wait < 1800)
+        {
+            s->hdx_info0_tone_run = 0;
+        }
+        else if (s->hdx_signal_bits >= 24  &&  (s->bitstream & 0xFFFFFF) == 0x000008)
         {
             /* A single phase reversal after steady tone, then steady tone again: the far
                end's tone reversal (V.34/12.2.1.1.2, 12.2.1.2.3, 12.2.2.1.3, 12.2.2.2.2),
@@ -1868,6 +1881,16 @@ span_log(s->logging, SPAN_LOG_FLOW, "Signal down\n");
 span_log(s->logging, SPAN_LOG_FLOW, "Signal up\n");
                 s->signal_present = true;
                 s->persistence2 = 0;
+                /* The far end's INFO0 follows 75ms of silence. The signal coming up without
+                   that, at the start of phase 2, is the tail of its V.8 JM. */
+                if (!s->duplex  &&  s->stage == V34_RX_STAGE_INFO0  &&  !s->hdx_info0_seen  &&  s->hdx_info0_quiet >= 320)
+                    s->hdx_info0_gap_seen = true;
+                /*endif*/
+                s->hdx_info0_quiet = 0;
+            }
+            else if (s->hdx_info0_quiet < 320)
+            {
+                s->hdx_info0_quiet++;
             }
             /*endif*/
         }
@@ -5379,6 +5402,9 @@ int v34_rx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_carrier
     s->rx.hdx_info0_count = 0;
     s->rx.hdx_info0_repeat_req = false;
     s->rx.hdx_info0_tone_run = 0;
+    s->rx.hdx_info0_gap_seen = false;
+    s->rx.hdx_info0_quiet = 0;
+    s->rx.hdx_info0_wait = 0;
     s->rx.hdx_signal_bits = 0;
     s->rx.hdx_restarts_seen = 0;
     s->rx.hdx_p3_watch = false;
