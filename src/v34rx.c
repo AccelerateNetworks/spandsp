@@ -100,6 +100,19 @@
 #include "v34_shell_map.h"
 #include "v34_probe_signals.h"
 
+/* In data mode a short loss of level is ridden through rather than taken as the end of the
+   data: carriers that lose a 20ms packet often fill it with silence and keep the RTP
+   sequence going, and ending the data there loses the page (seen on PSTN loop calls).
+   The source's real turn-off, which follows its turn-off ones, is still taken at once. */
+#define V34_PRI_GAP_HANGOVER            240
+/* After a gap, the samples for which equalizer adaptation and the data measurements
+   stay off, while the gap passes through the equalizer */
+#define V34_PRI_GAP_GUARD               160
+/* After the guard, the symbols over which the data must be back to within 6dB of its level
+   before the gap. If it is not, the gap was a slip of the timing (a packet inserted or
+   thrown away), which the receiver cannot follow, and the data ends as before. */
+#define V34_PRI_GAP_CHECK_SYMBOLS       100
+
 #if !defined(M_PI)
 /* C99 systems may not define M_PI */
 #define M_PI 3.14159265358979323846264338327
@@ -209,7 +222,8 @@ static void data_put_bit(v34_rx_state_t *s, int bit)
         if (s->pri_ones_squelch)
             return;
         /*endif*/
-        s->pri_ones_count = (bit)  ?  s->pri_ones_count + 1  :  0;
+        /* Not counted in a gap, where the decoded zeros could look like the turn-off ones */
+        s->pri_ones_count = (bit  &&  s->carrier_drop_pending <= 0)  ?  s->pri_ones_count + 1  :  0;
         if (s->pri_ones_count >= 64)
         {
             span_log(s->logging, SPAN_LOG_FLOW, "Rx - turn-off ones, data passed on stops\n");
@@ -3219,6 +3233,9 @@ void v34_rx_primary_resync_start(v34_rx_state_t *s)
     span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel resynchronisation\n");
     s->cc_mode = V34_CC_RX_OFF;
     s->pri_resync = true;
+    s->carrier_drop_pending = 0;
+    s->pri_gap_check = 0;
+    s->pri_gap_failed = false;
     s->pri_wait_samples = 0;
     s->pri_put_step = s->pri_half_baud_step;
     s->pri_half = 0;
@@ -3809,6 +3826,10 @@ static void pri_set_stage(v34_rx_state_t *s, int stage)
     span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel phase %d: %s -> %s\n", s->pri_phase, pri_stage_to_str(s->pri_stage), pri_stage_to_str(stage));
     s->pri_stage = stage;
     s->pri_count = 0;
+    /* A gap, its guard and its check belong to the stage they started in */
+    s->carrier_drop_pending = 0;
+    s->pri_gap_check = 0;
+    s->pri_gap_failed = false;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -3997,6 +4018,9 @@ static void pri_data_start(v34_rx_state_t *s)
     s->data_symbols = 0;
     s->data_bits = 0;
     s->data_mse = 0.0f;
+    s->pri_gap_check = 0;
+    s->pri_gap_failed = false;
+    s->pri_gap_seen = false;
     s->pri_data_power_ref = power_meter_current(&s->power);
     s->pri_ones_count = 0;
     s->pri_ones_squelch = false;
@@ -4200,9 +4224,35 @@ static void pri_data_symbol(v34_rx_state_t *s, const complexf_t *z)
     phi = (s->data_nl)  ?  nl_phi(gx*gx + gy*gy, s->data_energy)  :  1.0f;
     target = complex_setf(gx*phi/s->data_scale, gy*phi/s->data_scale);
     err = complex_subf(&target, z);
-    s->data_mse += ((err.re*err.re + err.im*err.im) - s->data_mse)*0.01f;
-    pri_eq_tune(s, z, &target);
-    pri_track_carrier(s, z, &target);
+    /* Not while riding through a gap in the data: the gap would lower the rate asked for
+       next, and adapting to it would pull the equalizer and the carrier off the signal */
+    if (s->carrier_drop_pending == 0)
+    {
+        if (s->pri_gap_check > 0)
+        {
+            s->pri_gap_err += err.re*err.re + err.im*err.im;
+            if (--s->pri_gap_check == 0
+                &&
+                s->pri_gap_err/V34_PRI_GAP_CHECK_SYMBOLS > 4.0f*s->data_mse)
+            {
+                span_log(s->logging,
+                         SPAN_LOG_FLOW,
+                         "Rx - the data did not come back after the gap (MSE %.1fdB, %.1fdB before), so it ends\n",
+                         10.0f*log10f(s->pri_gap_err/V34_PRI_GAP_CHECK_SYMBOLS + 1.0e-10f),
+                         10.0f*log10f(s->data_mse + 1.0e-10f));
+                s->pri_gap_failed = true;
+            }
+            /*endif*/
+        }
+        else
+        {
+            s->data_mse += ((err.re*err.re + err.im*err.im) - s->data_mse)*0.01f;
+        }
+        /*endif*/
+        pri_eq_tune(s, z, &target);
+        pri_track_carrier(s, z, &target);
+    }
+    /*endif*/
 #if defined(V34_BYPASS_VITERBI)
     s->data_syms[2*s->data_sym_count] = (int16_t) gx << 7;
     s->data_syms[2*s->data_sym_count + 1] = (int16_t) gy << 7;
@@ -4904,6 +4954,8 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
     int i;
     int step;
     int32_t power;
+    bool low;
+    bool gap_ok;
     complexf_t z;
     complexf_t zz;
     complexf_t sample;
@@ -4951,18 +5003,50 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
         {
             /* In half-duplex mode the source's turn-off must be seen even when line noise
                keeps the level above the carrier off threshold, so also watch for a fall of
-               more than 12dB below the level during the data. */
+               more than 12dB below the level during the data. The same fall spots a lost
+               packet in the data, as the carrier off threshold takes too long to reach for
+               a 20ms gap. */
             if (power > s->pri_data_power_ref/4)
                 s->pri_data_power_ref += (power - s->pri_data_power_ref)/1024;
             /*endif*/
         }
         /*endif*/
+        low = (power < s->carrier_off_power
+               ||
+               (s->pri_stage == V34_PRI_RX_DATA
+                &&
+                !s->duplex
+                &&
+                (s->pri_gap_failed
+                 ||
+                 power < s->pri_data_power_ref/16
+                 ||
+                 /* Once in a gap, it only ends when the level is well back (6dB of
+                    hysteresis), so a level hovering at the threshold cannot hold it open */
+                 (s->carrier_drop_pending > 0  &&  power < s->pri_data_power_ref/4))));
+        /* Gaps are ridden through in half-duplex data, but not after the source's
+           turn-off ones, which mark the real end of the data */
+        gap_ok = (!s->duplex
+                  &&
+                  !s->pri_gap_failed
+                  &&
+                  /* Not early in the data, before data_mse has settled enough to check
+                     that the data came back after the gap */
+                  s->pri_stage == V34_PRI_RX_DATA
+                  &&
+                  !s->pri_ones_squelch
+                  &&
+                  s->data_symbols >= 300);
         if (s->signal_present)
         {
-            if (power < s->carrier_off_power
-                ||
-                (s->pri_stage == V34_PRI_RX_DATA  &&  !s->duplex  &&  power < s->pri_data_power_ref/16))
+            if (low  &&  s->carrier_drop_pending < 0)
+                s->carrier_drop_pending = 0;
+            /*endif*/
+            if (low  &&  (!gap_ok  ||  ++s->carrier_drop_pending >= V34_PRI_GAP_HANGOVER))
             {
+                s->carrier_drop_pending = 0;
+                s->pri_gap_failed = false;
+                s->pri_gap_check = 0;
                 s->signal_present = false;
                 span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel signal down (%s)\n", pri_stage_to_str(s->pri_stage));
                 if (s->pri_stage == V34_PRI_RX_DATA)
@@ -4978,7 +5062,12 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
                              s->pri_timing_freq*0.5e6f);
                     s->put_bit(s->put_bit_user_data, SIG_STATUS_CARRIER_DOWN);
                     pri_set_stage(s, V34_PRI_RX_IDLE);
-                    pri_timing_page_end(s);
+                    /* A gap may have been a slip, which would throw the clock fit off */
+                    if (s->pri_gap_seen)
+                        s->pri_fit_n = 0;
+                    else
+                        pri_timing_page_end(s);
+                    /*endif*/
                     if (!s->duplex  &&  s->data_symbols > 2000)
                     {
                         int n;
@@ -5006,6 +5095,28 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
                 else if (s->pri_stage != V34_PRI_RX_WAIT_S  &&  s->pri_stage != V34_PRI_RX_IDLE)
                 {
                     s->pri_events |= V34_PRI_EVENT_SIGNAL_LOST;
+                }
+                /*endif*/
+            }
+            else if (!low)
+            {
+                if (s->carrier_drop_pending > 0)
+                {
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - primary channel gap of %d samples (%s), carried on\n", s->carrier_drop_pending, pri_stage_to_str(s->pri_stage));
+                    /* The equalizer still holds the gap for a while: keep adaptation and
+                       the measurements off until it has passed through */
+                    s->carrier_drop_pending = -V34_PRI_GAP_GUARD;
+                    if (s->pri_stage == V34_PRI_RX_DATA)
+                    {
+                        s->pri_gap_check = V34_PRI_GAP_CHECK_SYMBOLS;
+                        s->pri_gap_err = 0.0f;
+                        s->pri_gap_seen = true;
+                    }
+                    /*endif*/
+                }
+                else if (s->carrier_drop_pending < 0)
+                {
+                    s->carrier_drop_pending++;
                 }
                 /*endif*/
             }

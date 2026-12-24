@@ -1038,6 +1038,13 @@ typedef struct
     float pri_ls_d2;
     /*! \brief A running average of the recent squared error in TRN */
     float pri_mse_recent;
+    /*! \brief After a gap in the data, symbols left to check that the data came back, the
+               error over them, and whether it did not */
+    int pri_gap_check;
+    float pri_gap_err;
+    bool pri_gap_failed;
+    /*! \brief A gap in the data was ridden through on this page */
+    bool pri_gap_seen;
     int pri_ls_n;
     /*! \brief The T/2 samples received during PP, for finding the PP alignment */
     complexf_t pri_pp_samples[2*288 + 2*V34_PRI_EQ_LEN + 8];
