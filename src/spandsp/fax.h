@@ -128,6 +128,13 @@ SPAN_DECLARE(logging_state_t *) fax_get_logging_state(fax_state_t *s);
     \return 0 for OK, else -1. */
 SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party);
 
+/*! Get the size of the fax_state_t as this library was built. A program that allocates
+    the structure itself (with SPANDSP_EXPOSE_INTERNAL_STRUCTURES, e.g. FreeSWITCH's
+    mod_spandsp) must check this against its own sizeof() before using the library: a
+    library built from newer private headers would otherwise overrun the allocation.
+    \return The size in bytes. */
+SPAN_DECLARE(size_t) fax_state_size(void);
+
 /*! Initialise a FAX context.
     \brief Initialise a FAX context.
     \param s The FAX context.

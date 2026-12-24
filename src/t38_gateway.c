@@ -3731,6 +3731,12 @@ static int t38_gateway_t38_init(t38_gateway_state_t *t,
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(size_t) t38_gateway_state_size(void)
+{
+    return sizeof(t38_gateway_state_t);
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(t38_gateway_state_t *) t38_gateway_init(t38_gateway_state_t *s,
                                                      t38_tx_packet_handler_t tx_packet_handler,
                                                      void *tx_packet_user_data)

@@ -130,6 +130,13 @@ SPAN_DECLARE(logging_state_t *) t38_terminal_get_logging_state(t38_terminal_stat
 SPAN_DECLARE(int) t38_terminal_restart(t38_terminal_state_t *s,
                                        bool calling_party);
 
+/*! Get the size of the t38_terminal_state_t as this library was built. A program that allocates
+    the structure itself (with SPANDSP_EXPOSE_INTERNAL_STRUCTURES, e.g. FreeSWITCH's
+    mod_spandsp) must check this against its own sizeof() before using the library: a
+    library built from newer private headers would otherwise overrun the allocation.
+    \return The size in bytes. */
+SPAN_DECLARE(size_t) t38_terminal_state_size(void);
+
 /*! \brief Initialise a termination mode T.38 context.
     \param s The T.38 context.
     \param calling_party True if the context is for a calling party. False if the

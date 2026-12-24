@@ -1818,6 +1818,12 @@ SPAN_DECLARE(int) t38_terminal_restart(t38_terminal_state_t *s,
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(size_t) t38_terminal_state_size(void)
+{
+    return sizeof(t38_terminal_state_t);
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(t38_terminal_state_t *) t38_terminal_init(t38_terminal_state_t *s,
                                                        bool calling_party,
                                                        t38_tx_packet_handler_t tx_packet_handler,

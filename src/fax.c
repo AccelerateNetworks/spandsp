@@ -1324,6 +1324,12 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party)
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(size_t) fax_state_size(void)
+{
+    return sizeof(fax_state_t);
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(fax_state_t *) fax_init(fax_state_t *s, bool calling_party)
 {
     v8_parms_t v8_parms;
