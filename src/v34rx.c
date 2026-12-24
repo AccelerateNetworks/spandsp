@@ -1506,8 +1506,12 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
         return;
     }
     /*endif*/
-    if (!s->duplex  &&  s->stage == V34_RX_STAGE_INFO0  &&  !s->hdx_info0_seen)
+    if (s->stage == V34_RX_STAGE_INFO0  &&  !s->hdx_info0_seen)
     {
+        /* In full duplex (V.34/11.2.2.1.1, 11.2.2.2.1) only the tone run is used: the far
+           end keeps its tone going until it has our INFO0, so a second of it with no INFO0
+           means ours or its INFO0 was lost. Without this a lost INFO0 stopped phase 2 for
+           good, as only a bad CRC led to a repeat. */
         /* V.34/12.2.1.3.1, 12.2.1.4.1, 12.2.2.3.1, 12.2.2.4.1: the far end's tone before a
            good INFO0 means its INFO0 was missed altogether, so ask for it again. INFO0
            itself never has a long run without phase reversals. A bad CRC does the same,
@@ -1526,7 +1530,7 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
         {
             s->hdx_info0_tone_run = 0;
         }
-        else if (s->hdx_signal_bits >= 24  &&  (s->bitstream & 0xFFFFFF) == 0x000008)
+        else if (!s->duplex  &&  s->hdx_signal_bits >= 24  &&  (s->bitstream & 0xFFFFFF) == 0x000008)
         {
             /* A single phase reversal after steady tone, then steady tone again: the far
                end's tone reversal (V.34/12.2.1.1.2, 12.2.1.2.3, 12.2.2.1.3, 12.2.2.2.2),
@@ -1546,6 +1550,13 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
             {
                 span_log(s->logging, SPAN_LOG_FLOW, "Rx - tone but no INFO0, so INFO0 was missed\n");
                 s->received_event = V34_EVENT_INFO0_BAD;
+                /* In full duplex the far end's tone does not stop, so start counting again,
+                   or this would only ever fire once. When both ends lost the first INFO0, our
+                   second repeat is what tells the far end (its second INFO0 without our
+                   acknowledgement) that it must send its INFO0 again. */
+                if (s->duplex)
+                    s->hdx_info0_tone_run = 0;
+                /*endif*/
             }
             /*endif*/
         }
@@ -1903,7 +1914,7 @@ span_log(s->logging, SPAN_LOG_FLOW, "Signal up\n");
                 s->persistence2 = 0;
                 /* The far end's INFO0 follows 75ms of silence. The signal coming up without
                    that, at the start of phase 2, is the tail of its V.8 JM. */
-                if (!s->duplex  &&  s->stage == V34_RX_STAGE_INFO0  &&  !s->hdx_info0_seen  &&  s->hdx_info0_quiet >= 320)
+                if (s->stage == V34_RX_STAGE_INFO0  &&  !s->hdx_info0_seen  &&  s->hdx_info0_quiet >= 320)
                     s->hdx_info0_gap_seen = true;
                 /*endif*/
                 s->hdx_info0_quiet = 0;
