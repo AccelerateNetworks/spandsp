@@ -1265,6 +1265,67 @@ static int process_rx_mph(v34_rx_state_t *s, mph_t *mph, uint8_t buf[])
 }
 /*- End of function --------------------------------------------------------*/
 
+static void hdx_log_reversal(v34_rx_state_t *s, const char *who)
+{
+    /* What the reversal detector saw: the last 32 info bits (newest in bit 0), the
+       steady bits counted, the bits with signal present, and the event it replaces */
+    span_log(s->logging,
+             SPAN_LOG_FLOW,
+             "Rx - %s reversal detail: bits %08X, persistence2 %d, signal bits %d, event %d, stage %d\n",
+             who,
+             s->bitstream,
+             s->persistence2,
+             s->hdx_signal_bits,
+             s->received_event,
+             s->stage);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_tone_reversal(v34_rx_state_t *s)
+{
+    hdx_log_reversal(s, "tone");
+    /* A phase reversal after a period of steady tone */
+    if (s->half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+    {
+        if (s->received_event == V34_EVENT_INFO0_OK)
+        {
+            /* V.34/12.2.1.1.2 and 12.2.2.2.2: the recipient's tone reversal. The next
+               info message will be the recipient's INFOh. */
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone reversal\n");
+            s->received_event = V34_EVENT_REVERSAL_1;
+            /* The recipient goes quiet, then sends its tone after L1/L2 */
+        }
+        else if (s->received_event == V34_EVENT_REVERSAL_1)
+        {
+            /* We have sent L1/L2 and are waiting for the recipient's tone, but its tone
+               came back with a phase reversal before we had counted 50ms of it. It
+               missed our reversal or L1/L2 and has started again (V.34/12.2.1.4.2,
+               12.2.2.4.2). */
+            s->hdx_restarts_seen++;
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone reversal again (probing restart %d)\n", s->hdx_restarts_seen);
+        }
+        /*endif*/
+    }
+    else
+    {
+        if (s->received_event != V34_EVENT_REVERSAL_1
+            &&
+            s->received_event != V34_EVENT_L2_SEEN
+            &&
+            s->received_event != V34_EVENT_TONE_SEEN)
+        {
+            /* V.34/12.2.1.2.4 and 12.2.2.1.4: the source's tone reversal. L1 and L2 follow. */
+            span_log(s->logging, SPAN_LOG_FLOW, "Rx - source's tone reversal\n");
+            s->received_event = V34_EVENT_REVERSAL_1;
+            s->tone_ab_hop_time = s->sample_time;
+            l1_l2_analysis_init(s);
+        }
+        /*endif*/
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
 static void hdx_put_tone_bit(v34_rx_state_t *s, int bit)
 {
     /* Half-duplex phase 2 (V.34/12.2), after INFO0 has been received. A steady tone
@@ -1276,6 +1337,21 @@ static void hdx_put_tone_bit(v34_rx_state_t *s, int bit)
     {
         if (!s->signal_present)
         {
+            s->persistence2 = 0;
+            return;
+        }
+        /*endif*/
+        /* A phase reversal is a single one, after more than 20 steady bits, and followed
+           by steady tone again. Wait for 3 steady bits (5ms) after the one before acting
+           on it. The start of an info frame (fill 1111, V.34/10.1.2.3) gives two or more
+           ones in a row, so it is no longer taken for a reversal: before, the source took
+           the start of the recipient's INFOh, and either side the start of a repeated
+           INFO0, for the far end's tone reversal. */
+        if (s->hdx_signal_bits >= 25  &&  (s->bitstream & 0x1FFFFFF) == 0x0000008)
+        {
+            hdx_tone_reversal(s);
+            /* The 3 steady bits after the reversal have been used */
+            s->persistence1 = 3;
             s->persistence2 = 0;
             return;
         }
@@ -1303,53 +1379,6 @@ static void hdx_put_tone_bit(v34_rx_state_t *s, int bit)
         }
         /*endif*/
         return;
-    }
-    /*endif*/
-    if (!s->signal_present)
-        s->persistence2 = 0;
-    /*endif*/
-    if (s->persistence2 > 20)
-    {
-        /* A phase reversal after a period of steady tone */
-        if (s->half_duplex_source == V34_HALF_DUPLEX_SOURCE)
-        {
-            if (s->received_event == V34_EVENT_INFO0_OK)
-            {
-                /* V.34/12.2.1.1.2 and 12.2.2.2.2: the recipient's tone reversal. The next
-                   info message will be the recipient's INFOh. */
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone reversal\n");
-                s->received_event = V34_EVENT_REVERSAL_1;
-                /* The recipient goes quiet, then sends its tone after L1/L2 */
-            }
-            else if (s->received_event == V34_EVENT_REVERSAL_1)
-            {
-                /* We have sent L1/L2 and are waiting for the recipient's tone, but its tone
-                   came back with a phase reversal before we had counted 50ms of it. It
-                   missed our reversal or L1/L2 and has started again (V.34/12.2.1.4.2,
-                   12.2.2.4.2). */
-                s->hdx_restarts_seen++;
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone reversal again (probing restart %d)\n", s->hdx_restarts_seen);
-            }
-            /*endif*/
-        }
-        else
-        {
-            if (s->received_event != V34_EVENT_REVERSAL_1
-                &&
-                s->received_event != V34_EVENT_L2_SEEN
-                &&
-                s->received_event != V34_EVENT_TONE_SEEN)
-            {
-                /* V.34/12.2.1.2.4 and 12.2.2.1.4: the source's tone reversal. L1 and L2 follow. */
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - source's tone reversal\n");
-                s->received_event = V34_EVENT_REVERSAL_1;
-                s->tone_ab_hop_time = s->sample_time;
-                l1_l2_analysis_init(s);
-            }
-            /*endif*/
-        }
-        /*endif*/
-        s->persistence1 = 0;
     }
     /*endif*/
     s->persistence2 = 0;
@@ -1458,6 +1487,7 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
            the recipient going back to V.34/12.2.1.2.3 (or 12.2.2.1.3) because it missed
            our phase reversal or L1/L2 (V.34/12.2.1.4.2, 12.2.2.4.2): treat it as its first
            reversal again. */
+        hdx_log_reversal(s, "probing restart");
         s->hdx_restarts_seen++;
         span_log(s->logging, SPAN_LOG_FLOW, "Rx - recipient's tone reversal again (probing restart %d)\n", s->hdx_restarts_seen);
         s->received_event = V34_EVENT_REVERSAL_1;
@@ -1483,6 +1513,7 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                end's INFO0, so this is not our echo either. A far end that keeps going round
                its tone and reversal, with silence between (12.2.1.4.2), never gives a whole
                second of tone, so without this we never ask for its INFO0 again. */
+            hdx_log_reversal(s, "no INFO0");
             span_log(s->logging, SPAN_LOG_FLOW, "Rx - tone reversal but no INFO0, so INFO0 was missed\n");
             s->received_event = V34_EVENT_INFO0_BAD;
             s->hdx_info0_tone_run = 0;
