@@ -116,6 +116,7 @@
 #if defined(SPANDSP_SUPPORT_V34)
 #include "spandsp/private/bitstream.h"
 #include "spandsp/private/v34.h"
+#include "v34_local.h"
 #endif
 #include "spandsp/private/v17tx.h"
 #include "spandsp/private/v17rx.h"
@@ -227,6 +228,22 @@ static void v34_fallback(fax_state_t *s)
 /*- End of function --------------------------------------------------------*/
 
 
+static int v34_cc_rate(v34_state_t *v)
+{
+    /* The control channel runs at 2400bps only when both MPh sequences ask for it */
+    return (v->rx.local_mph.control_channel_2400  &&  v->rx.mph.control_channel_2400)  ?  2400  :  1200;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_note_rates(fax_state_t *s, int bit_rate)
+{
+    if (bit_rate > 0)
+        s->v34_data_rate = bit_rate;
+    /*endif*/
+    s->v34_control_rate = v34_cc_rate(&s->modems.fast_modems.v34);
+}
+/*- End of function --------------------------------------------------------*/
+
 static int v34_hdlc_end(fax_state_t *s)
 {
     /* T.30 has shut down the HDLC transmitter. With V.21 the modem would stop now, and
@@ -273,6 +290,9 @@ static int v34_get_bit(void *user_data)
            least 2 flags before the first frame on the control channel. Start the primary
            channel with flags too. */
         s->v34_last_tx_stage = v->tx.stage;
+        if (v->tx.stage == V34_TX_STAGE_DATA)
+            v34_note_rates(s, v->tx.parms.bit_rate);
+        /*endif*/
         s->v34_preamble_bits = 8*((v->tx.stage == V34_TX_STAGE_HDX_CC_DATA)  ?  4  :  20);
         s->v34_abort_bits = 0;
         if (v->tx.stage == V34_TX_STAGE_HDX_CC_DATA  ||  v->tx.stage == V34_TX_STAGE_DATA)
@@ -382,6 +402,12 @@ static void v34_put_bit(void *user_data, int bit)
                     t30_front_end_status(&s->t30, T30_FRONT_END_SEND_STEP_COMPLETE);
                 /*endif*/
             }
+            /*endif*/
+            break;
+        case SIG_STATUS_TRAINING_SUCCEEDED:
+            /* B1 received: the primary channel data starts at the rate the MPh pair chose */
+            if (v->rx.current_demodulator == V34_MODULATION_V34)
+                v34_note_rates(s, v->rx.parms.bit_rate);
             /*endif*/
             break;
         case SIG_STATUS_CARRIER_DOWN:
@@ -1282,6 +1308,8 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party)
     /* With V.34 support, V.8 starts when the line is first used, as the call function
        depends on whether there is a document to send */
     s->v34_phase = FAX_V34_V8_PENDING;
+    s->v34_data_rate = 0;
+    s->v34_control_rate = 0;
     s->v8_tx_done = false;
     s->v8_ci_tried = false;
     s->v8_ci_listen = false;
@@ -1327,6 +1355,41 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party)
 SPAN_DECLARE(int) fax_get_v34_phase(fax_state_t *s)
 {
     return s->v34_phase;
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(bool) fax_get_v34_rates(fax_state_t *s, int *data_rate, int *control_rate)
+{
+    int data;
+    int control;
+
+    data = 0;
+    control = 0;
+#if defined(SPANDSP_SUPPORT_V34)
+    data = s->v34_data_rate;
+    control = s->v34_control_rate;
+    if (data == 0  &&  s->v34_phase == FAX_V34_ACTIVE)
+    {
+        v34_state_t *v;
+
+        /* No page yet: the rate the MPh exchange chose, once both MPh are known */
+        v = &s->modems.fast_modems.v34;
+        if (v->rx.mph.max_data_rate > 0  &&  v->rx.local_mph.max_data_rate > 0)
+        {
+            data = 2400*v34_choose_hdx_rate(&v->rx.local_mph, &v->rx.mph);
+            control = v34_cc_rate(v);
+        }
+        /*endif*/
+    }
+    /*endif*/
+#endif
+    if (data_rate)
+        *data_rate = data;
+    /*endif*/
+    if (control_rate)
+        *control_rate = control;
+    /*endif*/
+    return data > 0;
 }
 /*- End of function --------------------------------------------------------*/
 

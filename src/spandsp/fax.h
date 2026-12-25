@@ -135,6 +135,15 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party);
     \return The V.34 phase. */
 SPAN_DECLARE(int) fax_get_v34_phase(fax_state_t *s);
 
+/*! Get the V.34 half-duplex rates of a call. T.30 reports the V.17/V.29/V.27ter rate in its
+    statistics (V.27ter 2400bps in a V.34 DCS), so a V.34 call must be reported from here.
+    \param s The FAX context.
+    \param data_rate The primary channel data rate of the last page sent or received in bps,
+           or before the first page the rate the MPh exchange chose. 0 if V.34 was not used.
+    \param control_rate The control channel rate, 1200 or 2400bps. 0 if V.34 was not used.
+    \return True if V.34 half-duplex was used (a primary channel rate is known). */
+SPAN_DECLARE(bool) fax_get_v34_rates(fax_state_t *s, int *data_rate, int *control_rate);
+
 /*! Get the size of the fax_state_t as this library was built. A program that allocates
     the structure itself (with SPANDSP_EXPOSE_INTERNAL_STRUCTURES, e.g. FreeSWITCH's
     mod_spandsp) must check this against its own sizeof() before using the library: a

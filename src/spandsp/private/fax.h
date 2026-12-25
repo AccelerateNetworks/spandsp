@@ -80,6 +80,10 @@ struct fax_state_s
     int v34_last_tx_stage;
     /*! \brief Bits of preamble flags still to send */
     int v34_preamble_bits;
+    /*! \brief V.34: the primary channel data rate of the last page sent or received, in bps
+               (0 until one has been), and the control channel rate (1200 or 2400) */
+    int v34_data_rate;
+    int v34_control_rate;
     /*! \brief The last modem types T.30 asked for, to replay if V.8 does not lead to V.34 */
     int last_rx_type[4];
     int last_tx_type[4];

@@ -529,6 +529,19 @@ static void clock_skew_process(clock_skew_t *c, int16_t amp[], int len)
     /*endfor*/
 }
 
+static void log_v34_rates(int i, const char *tag)
+{
+    int data_rate;
+    int control_rate;
+    bool used;
+
+    if (chain[i].node.fax_state == NULL)
+        return;
+    used = fax_get_v34_rates(chain[i].node.fax_state, &data_rate, &control_rate);
+    printf("%s: V.34 used %s, data rate %d, control rate %d\n", tag, (used)  ?  "yes"  :  "no", data_rate, control_rate);
+}
+/*- End of function --------------------------------------------------------*/
+
 static int phase_b_handler(void *user_data, int result)
 {
     int i;
@@ -548,6 +561,7 @@ static int phase_b_handler(void *user_data, int result)
     snprintf(tag, sizeof(tag), "%c: Phase B", ch);
     printf("%c: Phase B handler - (0x%X) %s\n", ch, result, t30_frametype(result));
     fax_log_rx_parameters(s, tag);
+    log_v34_rates(i, tag);
     status = T30_ERR_OK;
 
     if ((u = t30_get_rx_ident(s)))
@@ -795,6 +809,7 @@ static void phase_e_handler(void *user_data, int result)
     fax_log_final_transfer_statistics(s, tag);
     fax_log_tx_parameters(s, tag);
     fax_log_rx_parameters(s, tag);
+    log_v34_rates(i, tag);
     t30_get_transfer_statistics(s, &t);
     chain[i].succeeded = (result == T30_ERR_OK);
     chain[i].phase_e_reached = true;
