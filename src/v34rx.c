@@ -1904,6 +1904,7 @@ static int info_rx(v34_rx_state_t *s, const int16_t amp[], int len)
     float ii;
     float qq;
     uint32_t angle;
+    int32_t ang;
     int32_t power;
 
     s->agc_scaling = 0.01f;
@@ -1975,7 +1976,10 @@ span_log(s->logging, SPAN_LOG_FLOW, "Signal up\n");
         zz.im = -sample.re*z.im - sample.im*z.re;
         angle = arctan2(zz.im, zz.re);
         V34_DEBUG_PRINTF("XXX%d, %7d, %f, %f, 0x%08X, %d\n", s->calling_party, amp[i], zz.re, zz.im, angle, angle);
-        if (abs(angle - s->last_angles[1]) > DDS_PHASE(90.0f)  &&  s->blip_duration > 3)
+        /* The difference of two DDS phases, taken in uint32_t so it wraps, then read as
+           signed. abs() of it was an int conversion plus abs(INT_MIN) at 180 degrees. */
+        ang = (int32_t) (angle - s->last_angles[1]);
+        if ((ang > DDS_PHASE(90.0f)  ||  ang < -DDS_PHASE(90.0f))  &&  s->blip_duration > 3)
         {
             put_info_bit(s, 1, i);
             s->duration = 0;
